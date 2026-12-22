@@ -1,0 +1,332 @@
+//! OS-neutral chat controller behind the Primus window. The page sends JSON
+//! requests, the controller answers with JSON events and, when a reply is
+//! needed, a generation job for the provider. No Win32 here, so it is tested
+//! on any OS.
+use crate::conversation::Store;
+use serde_json::{Value, json};
+
+/// What the controller needs from the platform: the secret and the settings.
+pub trait Host {
+    fn api_key(&self) -> Option<String>;
+    fn save_key(&mut self, key: &str) -> Result<(), String>;
+    fn remove_key(&mut self);
+    fn save_model(&mut self, model: &str) -> Result<(), String>;
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    /// Send this to the page.
+    Emit(Value),
+    /// Start a provider request. Its results carry `generation` back.
+    Generate {
+        generation: u64,
+        model: String,
+        key: String,
+        /// `(role, content)`, oldest first.
+        turns: Vec<(String, String)>,
+    },
+    /// Stop the running provider request.
+    Cancel,
+}
+
+pub struct Chat {
+    store: Option<Store>,
+    active: Option<String>,
+    turns: Vec<(String, String)>,
+    partial: String,
+    busy: bool,
+    generation: u64,
+    search: String,
+    model: String,
+}
+
+pub fn valid_model(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 128 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+fn notice(text: impl Into<String>) -> Action {
+    Action::Emit(json!({"type":"notice","text":text.into()}))
+}
+
+impl Chat {
+    /// Opens on the most recently used conversation, if there is one.
+    pub fn new(store: Option<Store>, model: String) -> Self {
+        let mut chat = Self {
+            store,
+            active: None,
+            turns: vec![],
+            partial: String::new(),
+            busy: false,
+            generation: 0,
+            search: String::new(),
+            model,
+        };
+        let latest = chat.store.as_ref().and_then(|s| s.list().ok()?.into_iter().next());
+        if let Some(c) = latest {
+            chat.open(&c.id);
+        }
+        chat
+    }
+
+    /// Handles one message from the page. Unknown or malformed input is ignored.
+    pub fn handle(&mut self, raw: &str, host: &mut dyn Host) -> Vec<Action> {
+        let Ok(req) = serde_json::from_str::<Value>(raw) else {
+            return vec![];
+        };
+        let field = |name: &str| req[name].as_str().unwrap_or_default().to_string();
+        let mut out = vec![];
+        match req["type"].as_str().unwrap_or_default() {
+            "ready" => {}
+            "send" => return self.send(field("text").trim(), host),
+            "stop" => self.stop(&mut out),
+            "new" => {
+                self.stop(&mut out);
+                self.active = None;
+                self.turns.clear();
+            }
+            "open" => {
+                self.stop(&mut out);
+                self.open(&field("id"));
+            }
+            "search" => self.search = field("term"),
+            "rename" => {
+                let title = field("title").trim().to_string();
+                if !title.is_empty()
+                    && let Some(db) = &self.store
+                    && db.rename(&field("id"), &title).is_err()
+                {
+                    out.push(notice("Could not rename the conversation."));
+                }
+            }
+            "delete" => {
+                let id = field("id");
+                if self.active.as_deref() == Some(id.as_str()) {
+                    self.stop(&mut out);
+                }
+                match &self.store {
+                    Some(db) if db.delete(&id).is_ok() => {
+                        if self.active.as_deref() == Some(id.as_str()) {
+                            self.active = None;
+                            self.turns.clear();
+                        }
+                    }
+                    _ => out.push(notice("Could not delete the conversation.")),
+                }
+            }
+            "settings" => {
+                let (model, key) = (field("model").trim().to_string(), field("key").trim().to_string());
+                if !valid_model(&model) {
+                    return vec![notice(
+                        "Invalid model name. Use letters, numbers, dot, underscore or hyphen.",
+                    )];
+                }
+                if !key.is_empty()
+                    && let Err(e) = host.save_key(&key)
+                {
+                    return vec![notice(e)];
+                }
+                if let Err(e) = host.save_model(&model) {
+                    return vec![notice(e)];
+                }
+                self.model = model;
+                out.push(notice("Settings saved."));
+            }
+            "removeKey" => {
+                host.remove_key();
+                out.push(notice("API key removed."));
+            }
+            _ => return vec![],
+        }
+        out.push(self.state(host));
+        out
+    }
+
+    fn send(&mut self, text: &str, host: &mut dyn Host) -> Vec<Action> {
+        if self.busy || text.is_empty() {
+            return vec![];
+        }
+        // Checked before saving, so a failed send keeps the text in the box.
+        let Some(key) = host.api_key() else {
+            return vec![Action::Emit(json!({"type":"needKey"}))];
+        };
+        if self.active.is_none() {
+            self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
+        }
+        if let (Some(db), Some(id)) = (&self.store, &self.active)
+            && db.save_message(id, "user", text).is_err()
+        {
+            return vec![notice("Could not save the message to local history; not sent.")];
+        }
+        self.turns.push(("user".into(), text.into()));
+        self.busy = true;
+        self.partial.clear();
+        vec![
+            Action::Emit(json!({"type":"accepted"})),
+            self.state(host),
+            Action::Generate {
+                generation: self.generation,
+                model: self.model.clone(),
+                key,
+                turns: self.turns.clone(),
+            },
+        ]
+    }
+
+    pub fn delta(&mut self, generation: u64, text: &str) -> Vec<Action> {
+        if generation != self.generation || !self.busy {
+            return vec![];
+        }
+        self.partial.push_str(text);
+        vec![Action::Emit(json!({"type":"delta","text":text}))]
+    }
+
+    /// The provider finished; `error` is set when it failed.
+    pub fn finished(&mut self, generation: u64, error: Option<String>, host: &dyn Host) -> Vec<Action> {
+        if generation != self.generation || !self.busy {
+            return vec![];
+        }
+        self.busy = false;
+        let mut out = vec![];
+        match error {
+            None => self.keep_partial(),
+            Some(e) => {
+                self.partial.clear();
+                out.push(notice(format!("Gemini error: {e}")));
+            }
+        }
+        out.insert(0, self.state(host));
+        out
+    }
+
+    fn stop(&mut self, out: &mut Vec<Action>) {
+        if self.busy {
+            self.busy = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.keep_partial();
+            out.push(Action::Cancel);
+        }
+    }
+
+    fn keep_partial(&mut self) {
+        let answer = std::mem::take(&mut self.partial);
+        if answer.is_empty() {
+            return;
+        }
+        if let (Some(db), Some(id)) = (&self.store, &self.active) {
+            let _ = db.save_message(id, "assistant", &answer);
+        }
+        self.turns.push(("assistant".into(), answer));
+    }
+
+    fn open(&mut self, id: &str) {
+        let Some(db) = &self.store else { return };
+        if !db.exists(id).unwrap_or(false) {
+            return;
+        }
+        if let Ok(history) = db.messages(id) {
+            self.turns = history.into_iter().map(|m| (m.role, m.content)).collect();
+            self.active = Some(id.into());
+        }
+    }
+
+    fn state(&self, host: &dyn Host) -> Action {
+        let found = self.store.as_ref().map(|db| db.search(&self.search));
+        let conversations: Vec<Value> = found
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| json!({"id":c.id,"title":c.title,"updatedAt":c.updated_at}))
+            .collect();
+        let messages: Vec<Value> = self
+            .turns
+            .iter()
+            .map(|(role, content)| json!({"role":role,"content":content}))
+            .collect();
+        Action::Emit(json!({
+            "type":"state",
+            "conversations":conversations,
+            "active":self.active,
+            "messages":messages,
+            "busy":self.busy,
+            "partial":self.partial,
+            "model":self.model,
+            "hasKey":host.api_key().is_some(),
+            "history":self.store.is_some(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake(Option<String>);
+    impl Host for Fake {
+        fn api_key(&self) -> Option<String> {
+            self.0.clone()
+        }
+        fn save_key(&mut self, key: &str) -> Result<(), String> {
+            self.0 = Some(key.into());
+            Ok(())
+        }
+        fn remove_key(&mut self) {
+            self.0 = None;
+        }
+        fn save_model(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    fn chat() -> Chat {
+        Chat::new(Some(Store::open(":memory:").unwrap()), "gemini-2.5-flash".into())
+    }
+    fn stored(c: &Chat) -> Vec<String> {
+        let db = c.store.as_ref().unwrap();
+        db.messages(c.active.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect()
+    }
+    const SEND: &str = r#"{"type":"send","text":" hi "}"#;
+
+    #[test]
+    fn send_without_a_key_saves_nothing() {
+        let mut c = chat();
+        let out = c.handle(SEND, &mut Fake::default());
+        assert_eq!(out, vec![Action::Emit(json!({"type":"needKey"}))]);
+        assert!(c.store.as_ref().unwrap().list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reply_streams_and_is_saved() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(SEND, &mut h);
+        assert!(matches!(out.last(), Some(Action::Generate { generation: 0, .. })));
+        c.delta(0, "hel");
+        c.delta(0, "lo");
+        c.finished(0, None, &h);
+        assert_eq!(stored(&c), ["hi", "hello"]);
+    }
+
+    #[test]
+    fn stop_keeps_the_partial_reply_and_ignores_late_events() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        c.handle(SEND, &mut h);
+        c.delta(0, "part");
+        let out = c.handle(r#"{"type":"stop"}"#, &mut h);
+        assert!(out.contains(&Action::Cancel));
+        assert!(c.delta(0, "late").is_empty());
+        assert!(c.finished(0, None, &h).is_empty());
+        assert_eq!(stored(&c), ["hi", "part"]);
+    }
+
+    #[test]
+    fn new_chat_adds_no_empty_history_and_bad_input_is_ignored() {
+        let (mut c, mut h) = (chat(), Fake::default());
+        c.handle(r#"{"type":"new"}"#, &mut h);
+        assert!(c.store.as_ref().unwrap().list().unwrap().is_empty());
+        assert!(c.handle("not json", &mut h).is_empty());
+        assert!(c.handle(r#"{"type":"other"}"#, &mut h).is_empty());
+    }
+}

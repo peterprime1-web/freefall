@@ -5,9 +5,10 @@ the underlying Freefall brain remain available as separate components.
 
 ## Primus desktop shell
 
-`primus-windows` is a native Win32 application built in the existing Rust
-Windows crate. It establishes the Windows 11 app entry point and initial
-layout without adding a GUI framework. It uses the existing Python Gemini
+`primus-windows` is a chat window: a small Win32 frame in the existing Rust
+Windows crate that hosts a WebView2 view of the bundled page
+(`assets/chat.html`). It needs the Microsoft Edge WebView2 Runtime, which
+Windows 11 includes. The page loads nothing from the network. It uses the existing Python Gemini
 provider through a private JSON-lines bridge, preserving streamed text and
 conversation context. Settings stores the Gemini API key in Windows Credential
 Manager and stores only the selected model in `%APPDATA%\Primus\settings.ini`.

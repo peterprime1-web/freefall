@@ -29,6 +29,7 @@ path = "src/bin/primus.rs"
 [dependencies]
 freefall-client-core.workspace = true
 rusqlite.workspace = true
+serde_json.workspace = true
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -69,5 +70,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-[target.'cfg(windows)'.dependencies]
-serde_json.workspace = true
+# WebView2 host for the Primus window (MIT, github.com/wravery/webview2-rs),
+# pinned exactly; same `windows` 0.62 as above.
+[target.'cfg(windows)'.dependencies.webview2-com]
+version = "=0.39.1"

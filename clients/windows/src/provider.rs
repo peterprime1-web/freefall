@@ -83,6 +83,8 @@ impl ChatProvider for GeminiProvider {
             command.arg("-B");
         }
         command.args(["-m", "freefall.primus_chat"]);
+        // CREATE_NO_WINDOW: no console flashes up for each reply.
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
         if let Some(root) = workdir {
             command.current_dir(root);
         }

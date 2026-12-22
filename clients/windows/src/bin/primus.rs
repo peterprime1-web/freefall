@@ -1,4 +1,6 @@
-//! Primus's initial native Windows application shell.
+//! Primus desktop chat window.
+// A windowed app: no console opens behind it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 fn main() {

@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Primus</title>
+<style>
+:root{--bg:#faf9f6;--side:#f1efe9;--card:#fff;--text:#24221f;--dim:#77736a;--line:#e4e1d8;--hover:#e8e5dd;--user:#eeebe3;--accent:#c4633f;--code:#f3f1eb;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#222220;--side:#1a1a19;--card:#2e2e2b;--text:#eceae4;--dim:#9d998f;--line:#3b3a36;--hover:#2c2c29;--user:#31312e;--accent:#d97a55;--code:#171716;color-scheme:dark}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:flex;background:var(--bg);color:var(--text);font:15px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow:hidden}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:8px;cursor:pointer;padding:6px 10px}
+button:hover{background:var(--hover)}
+input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;width:100%;outline:none}
+input:focus{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block}
+aside{width:264px;flex:none;display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--side);border-right:1px solid var(--line)}
+body.closed aside{display:none}
+.brand{font-weight:600;font-size:18px;padding:2px 8px}
+.wide{display:flex;gap:10px;align-items:center;width:100%;text-align:left}
+#list{flex:1;overflow-y:auto;margin:0 -4px;padding:0 4px}
+.group{color:var(--dim);font-size:12px;font-weight:600;padding:12px 8px 4px}
+.item{display:flex;align-items:center;border-radius:8px}
+.item:hover,.item.on{background:var(--hover)}
+.item>.name{flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.item>.act{visibility:hidden;padding:5px}
+.item:hover>.act,.item:focus-within>.act{visibility:visible}
+.act svg{width:15px;height:15px}
+main{flex:1;min-width:0;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:8px;padding:8px 12px}
+#model{color:var(--dim);font-size:13px}
+#scroll{flex:1;overflow-y:auto}
+.column{max-width:760px;margin:0 auto;padding:0 24px;width:100%}
+#thread{padding-top:12px;padding-bottom:24px}
+.msg{margin:18px 0;overflow-wrap:anywhere}
+.msg.user{display:flex;justify-content:flex-end}
+.msg.user>div{background:var(--user);padding:10px 16px;border-radius:18px;max-width:80%;white-space:pre-wrap}
+.msg p{margin:0 0 12px}
+.msg h3{font-size:17px;margin:20px 0 8px}
+.msg ul,.msg ol{margin:0 0 12px;padding-left:24px}
+.msg code{font:13px/1.55 "Cascadia Code",Consolas,monospace;background:var(--code);border-radius:5px;padding:1px 5px}
+.code{background:var(--code);border:1px solid var(--line);border-radius:12px;margin:0 0 12px}
+.code>div{display:flex;justify-content:space-between;align-items:center;color:var(--dim);font-size:12px;padding:4px 6px 4px 14px;border-bottom:1px solid var(--line)}
+.code pre{margin:0;padding:12px 14px;overflow-x:auto}
+.code pre code{background:none;padding:0}
+.copy{font-size:12px;color:var(--dim)}
+.dots::after{content:"●";color:var(--accent);animation:pulse 1s infinite alternate}
+@keyframes pulse{to{opacity:.2}}
+body.empty #scroll{flex:0}
+body.empty main{justify-content:center}
+body.empty header{position:absolute;top:0}
+textarea:focus-visible{outline:none}
+#hello{text-align:center;font-size:28px;margin-bottom:24px;display:none}
+body.empty #hello{display:block}
+footer{padding-bottom:10px}
+#box{display:flex;align-items:flex-end;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:24px;padding:10px 10px 10px 18px;box-shadow:0 4px 18px rgba(0,0,0,.08)}
+#box:focus-within{border-color:var(--dim)}
+textarea{flex:1;font:inherit;color:inherit;background:none;border:0;outline:none;resize:none;max-height:200px;padding:5px 0}
+#send{background:var(--accent);color:#fff;width:36px;height:36px;border-radius:50%;padding:9px;flex:none}
+#send:disabled{opacity:.35;cursor:default}
+.fine{text-align:center;color:var(--dim);font-size:12px;margin-top:8px}
+dialog{border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--text);width:min(420px,92vw);padding:22px}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+dialog h2{margin:0 0 12px;font-size:18px}
+dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
+.row{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
+.primary,.primary:hover{background:var(--accent);color:#fff}
+#toast{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 16px;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:90vw;z-index:5}
+@media (max-width:640px){aside{position:fixed;inset:0 auto 0 0;z-index:4}}
+</style>
+</head>
+<body class="empty">
+<aside>
+  <div class="brand">Primus</div>
+  <button class="wide" id="new"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat</button>
+  <input id="search" placeholder="Search chats" aria-label="Search chats">
+  <nav id="list" aria-label="Chat history"></nav>
+  <button class="wide" id="open-settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Settings</button>
+</aside>
+<main>
+  <header>
+    <button id="toggle" aria-label="Show or hide sidebar"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
+    <span id="model"></span>
+  </header>
+  <div id="scroll"><div class="column" id="thread" aria-live="polite"></div></div>
+  <footer class="column">
+    <div id="hello">How can I help you today?</div>
+    <div id="box">
+      <textarea id="input" rows="1" placeholder="Message Primus" aria-label="Message"></textarea>
+      <button id="send" aria-label="Send" disabled></button>
+    </div>
+    <div class="fine">Replies come from Gemini and can be wrong.</div>
+  </footer>
+</main>
+<div id="toast" role="status" hidden></div>
+<dialog id="settings">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <label for="s-model">Gemini model</label><input id="s-model" autocomplete="off" spellcheck="false">
+    <label for="s-key">Gemini API key</label><input id="s-key" type="password" autocomplete="off">
+    <div class="row">
+      <button type="button" id="s-remove">Remove key</button>
+      <button value="cancel">Cancel</button>
+      <button value="ok" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="ask">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <input id="ask-input" aria-label="Chat title">
+    <div class="row"><button value="cancel" type="submit" formnovalidate>Cancel</button><button value="ok" id="ask-ok" class="primary"></button></div>
+  </form>
+</dialog>
+<script>
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const host = window.chrome && window.chrome.webview;
+  const post = m => host && host.postMessage(JSON.stringify(m));
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+  const ICON_SEND = '<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>';
+  const ICON_STOP = '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>';
+  const ICON_EDIT = '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>';
+  const ICON_DELETE = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>';
+
+  let state = {conversations: [], messages: [], busy: false, partial: "", model: "", hasKey: false};
+  let live = null, frame = 0, toastTimer = 0;
+
+  // Markdown is built as DOM nodes with textContent: model text is never parsed as HTML.
+  function inline(parent, text) {
+    const re = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      parent.append(text.slice(last, m.index));
+      if (m[1]) parent.append(el("code", "", m[1].slice(1, -1)));
+      else if (m[2]) parent.append(el("strong", "", m[2].slice(2, -2)));
+      else parent.append(el("em", "", m[3].slice(1, -1)));
+      last = re.lastIndex;
+    }
+    parent.append(text.slice(last));
+  }
+  function copy(text) {
+    const t = el("textarea");
+    t.value = text;
+    document.body.append(t);
+    t.select();
+    document.execCommand("copy");
+    t.remove();
+  }
+  function codeBlock(lang, text) {
+    const box = el("div", "code"), bar = el("div"), btn = el("button", "copy", "Copy"), pre = el("pre");
+    btn.onclick = () => { copy(text); btn.textContent = "Copied"; setTimeout(() => btn.textContent = "Copy", 1500); };
+    bar.append(el("span", "", lang || "code"), btn);
+    pre.append(el("code", "", text));
+    box.append(bar, pre);
+    return box;
+  }
+  function markdown(src) {
+    const out = document.createDocumentFragment();
+    const lines = src.replace(/\r\n/g, "\n").split("\n");
+    let para = null, list = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let m;
+      if ((m = line.match(/^\s*```(.*)$/))) {
+        const body = [];
+        while (++i < lines.length && !/^\s*```\s*$/.test(lines[i])) body.push(lines[i]);
+        out.append(codeBlock(m[1].trim(), body.join("\n")));
+        para = list = null;
+      } else if ((m = line.match(/^#{1,6}\s+(.*)$/))) {
+        const h = el("h3"); inline(h, m[1]); out.append(h);
+        para = list = null;
+      } else if ((m = line.match(/^\s*(?:([-*])|(\d+)\.)\s+(.*)$/))) {
+        const tag = m[1] ? "UL" : "OL";
+        if (!list || list.tagName !== tag) {
+          list = el(tag.toLowerCase());
+          if (m[2]) list.start = Number(m[2]);
+          out.append(list);
+        }
+        const li = el("li"); inline(li, m[3]); list.append(li);
+        para = null;
+      } else if (!line.trim()) {
+        para = null;
+      } else {
+        if (!para) { para = el("p"); out.append(para); list = null; }
+        else para.append(el("br"));
+        inline(para, line);
+      }
+    }
+    return out;
+  }
+
+  function message(m) {
+    const row = el("div", "msg " + m.role);
+    if (m.role === "user") row.append(el("div", "", m.content));
+    else row.append(markdown(m.content));
+    return row;
+  }
+  const nearBottom = () => { const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+  const toBottom = () => { $("scroll").scrollTop = $("scroll").scrollHeight; };
+  function paintLive() {
+    frame = 0;
+    if (!live) return;
+    const stick = nearBottom();
+    live.replaceChildren(state.partial ? markdown(state.partial) : el("span", "dots"));
+    if (stick) toBottom();
+  }
+  function composer() {
+    const b = $("send");
+    b.innerHTML = state.busy ? ICON_STOP : ICON_SEND;
+    b.setAttribute("aria-label", state.busy ? "Stop generating" : "Send");
+    b.disabled = !state.busy && !$("input").value.trim();
+  }
+  function group(ms) {
+    const day = new Date(); day.setHours(0, 0, 0, 0);
+    if (ms >= day.getTime()) return "Today";
+    if (ms >= day.getTime() - 864e5) return "Yesterday";
+    if (ms >= day.getTime() - 6 * 864e5) return "Previous 7 days";
+    return "Older";
+  }
+  function history() {
+    const nodes = [];
+    let current = "";
+    for (const c of state.conversations) {
+      const g = group(c.updatedAt);
+      if (g !== current) nodes.push(el("div", "group", current = g));
+      const row = el("div", "item" + (c.id === state.active ? " on" : ""));
+      const name = el("button", "name", c.title);
+      name.title = c.title;
+      name.onclick = () => post({type: "open", id: c.id});
+      const act = (icon, label, fn) => {
+        const b = el("button", "act"); b.innerHTML = icon; b.title = label; b.setAttribute("aria-label", label); b.onclick = fn; return b;
+      };
+      row.append(name,
+        act(ICON_EDIT, "Rename", () => ask("Rename chat", c.title, "Rename", title => post({type: "rename", id: c.id, title}))),
+        act(ICON_DELETE, "Delete", () => ask("Delete this chat?", null, "Delete", () => post({type: "delete", id: c.id}))));
+      nodes.push(row);
+    }
+    if (!nodes.length) nodes.push(el("div", "group", state.history === false ? "History is unavailable" : "No chats yet"));
+    $("list").replaceChildren(...nodes);
+  }
+  function render() {
+    const rows = state.messages.map(message);
+    live = null;
+    if (state.busy) {
+      live = el("div", "msg assistant");
+      rows.push(live);
+    }
+    $("thread").replaceChildren(...rows);
+    paintLive();
+    document.body.classList.toggle("empty", !rows.length);
+    $("model").textContent = state.model;
+    history();
+    composer();
+    toBottom();
+  }
+  function toast(text) {
+    $("toast").textContent = text;
+    $("toast").hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => $("toast").hidden = true, 6000);
+  }
+  function ask(title, value, ok, done) {
+    const d = $("ask"), input = $("ask-input");
+    $("ask-title").textContent = title;
+    $("ask-ok").textContent = ok;
+    input.hidden = value === null;
+    input.value = value || "";
+    d.returnValue = "";
+    d.onclose = () => { if (d.returnValue === "ok") done(input.value); };
+    d.showModal();
+  }
+  function openSettings() {
+    const d = $("settings");
+    $("s-model").value = state.model;
+    $("s-key").value = "";
+    $("s-key").placeholder = state.hasKey ? "Saved. Leave blank to keep it" : "Paste your key";
+    $("s-remove").hidden = !state.hasKey;
+    d.returnValue = "";
+    d.onclose = () => {
+      if (d.returnValue === "ok") post({type: "settings", model: $("s-model").value, key: $("s-key").value});
+      $("s-key").value = "";
+    };
+    d.showModal();
+  }
+  function send() {
+    const text = $("input").value;
+    if (!state.busy && text.trim()) post({type: "send", text});
+  }
+  function grow() {
+    const i = $("input");
+    i.style.height = "auto";
+    i.style.height = i.scrollHeight + "px";
+  }
+  function receive(m) {
+    if (m.type === "state") { state = m; render(); }
+    else if (m.type === "delta") { state.partial += m.text; if (!frame) frame = requestAnimationFrame(paintLive); }
+    else if (m.type === "accepted") { $("input").value = ""; grow(); composer(); }
+    else if (m.type === "needKey") { toast("Add your Gemini API key to start chatting."); openSettings(); }
+    else if (m.type === "notice") toast(m.text);
+  }
+
+  $("new").onclick = () => { post({type: "new"}); $("input").focus(); };
+  $("search").oninput = e => post({type: "search", term: e.target.value});
+  $("open-settings").onclick = openSettings;
+  $("s-remove").onclick = () => { $("settings").close(); post({type: "removeKey"}); };
+  $("toggle").onclick = () => document.body.classList.toggle("closed");
+  $("send").onclick = () => state.busy ? post({type: "stop"}) : send();
+  $("input").oninput = () => { grow(); composer(); };
+  $("input").onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+  };
+  if (innerWidth <= 640) document.body.classList.add("closed");
+  if (host) host.addEventListener("message", e => receive(e.data));
+  composer();
+  post({type: "ready"});
+  $("input").focus();
+})();
+</script>
+</body>
+</html>
