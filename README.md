@@ -14,13 +14,13 @@
   <img src="https://img.shields.io/badge/Linux-preview-555555" alt="Linux preview">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Primus desktop assistant. Talk, it clicks.</b></p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
+Primus is the product identity for the native desktop and Android applications in one assistant ecosystem. This repository contains the Freefall desktop app and voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview). It works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## Install
 

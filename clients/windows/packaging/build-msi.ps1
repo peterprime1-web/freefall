@@ -61,10 +61,13 @@ try {
   $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
   if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin primus-windows
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed for Primus" }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\primus-windows.exe") -Destination (Join-Path $Stage "bin")
 & $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") imports (Join-Path $Stage "bin\freefall-windows.exe")
 if ($LASTEXITCODE -ne 0) { throw "the client needs a Visual C++ runtime DLL (see above)" }
 

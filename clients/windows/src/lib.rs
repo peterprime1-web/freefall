@@ -22,12 +22,19 @@
 
 pub mod background;
 pub mod brain;
+pub mod conversation;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
 pub mod uia;
 pub mod winlist;
 
+#[cfg(windows)]
+mod credential;
+#[cfg(windows)]
+pub mod provider;
+#[cfg(windows)]
+pub mod shell;
 #[cfg(windows)]
 pub mod win;
 

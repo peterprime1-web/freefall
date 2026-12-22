@@ -33,6 +33,7 @@ fancy-regex = { version = "=0.20.2", default-features = false, features = ["std"
 # The brain owner token and nonces (the owner proof). Already locked through
 # tungstenite (rand), so it adds no crate.
 getrandom = "=0.4.4"
+rusqlite = { version = "=0.38.0", features = ["bundled"] }
 
 [profile.release]
 lto = true

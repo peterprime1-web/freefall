@@ -28,7 +28,7 @@ extension AppState {
             DiagnosticReport.LastTask(state: $0.state, mode: $0.mode, steps: $0.steps.count, seconds: $0.duration)
         }
         return DiagnosticReport.Facts(
-            appVersion: Freefall.version, macOS: ProcessInfo.processInfo.operatingSystemVersionString,
+            appVersion: Primus.version, macOS: ProcessInfo.processInfo.operatingSystemVersionString,
             macModel: Self.macModel(), mode: mode.rawValue, captureMode: captureMode.rawValue,
             provider: provider, model: model, modelKey: key, brain: "\(brainState) at \(brainURL)",
             permissions: currentPermissions(now: now), lastTask: last,

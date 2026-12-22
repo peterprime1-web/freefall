@@ -4,7 +4,7 @@ import FreefallCore
 
 /// "Check for Updates..." and the opt-in daily check (design: src/freefall/update.py).
 ///
-/// Flow: check (one GET, in the brain), then "Freefall X is available (you
+/// Flow: check (one GET, in the brain), then "Primus X is available (you
 /// have Y). Download?", download with progress in the menu (the brain checks
 /// the signed manifest and SHA-256), stage and check the code signature, then
 /// "Ready. Restart and install?". Two confirmations; never during a task.
@@ -36,7 +36,7 @@ final class UpdateController: NSObject {
             return URL(fileURLWithPath: p)
         }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Freefall")
+            .appendingPathComponent("Primus")
     }
 
     init(state: AppState, appURL: URL = Bundle.main.bundleURL,
@@ -94,9 +94,9 @@ final class UpdateController: NSObject {
         switch phase {
         case .idle: return "Check for Updates…"
         case .checking: return "Checking for Updates…"
-        case .available(let o): return "Download Freefall \(o.version)…"
-        case .downloading(let o, let pct): return "Downloading Freefall \(o.version)… \(pct)%"
-        case .ready(let o, _): return "Restart to Install Freefall \(o.version)…"
+        case .available(let o): return "Download Primus \(o.version)…"
+        case .downloading(let o, let pct): return "Downloading Primus \(o.version)… \(pct)%"
+        case .ready(let o, _): return "Restart to Install Primus \(o.version)…"
         case .installing: return "Installing…"
         }
     }
@@ -151,7 +151,7 @@ final class UpdateController: NSObject {
         case .notifyOnly:
             if case .available(let o) = outcome {
                 phase = .available(o)
-                state.updateNote = "Freefall \(o.version) is available (you have \(o.current))."
+                state.updateNote = "Primus \(o.version) is available (you have \(o.current))."
             }
         case .tellUser(let words):
             switch outcome {
@@ -166,14 +166,14 @@ final class UpdateController: NSObject {
 
     func askToDownload(_ o: UpdateCheck.Offer) {
         state.updateNote = nil
-        let a = alert("Freefall \(o.version) is available (you have \(o.current)). Download?",
+        let a = alert("Primus \(o.version) is available (you have \(o.current)). Download?",
                       "\(ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)) from GitHub. "
-                      + "Freefall checks its signature before anything is installed.",
+                      + "Primus checks its signature before anything is installed.",
                       buttons: ["Download", "Later", "Release notes"])
         switch a {
         case .alertFirstButtonReturn: download(o)
         case .alertThirdButtonReturn: if let u = o.notesURL { NSWorkspace.shared.open(u) }
-        default: break  // Later: stays in the menu as "Download Freefall X…"
+        default: break  // Later: stays in the menu as "Download Primus X…"
         }
     }
 
@@ -217,7 +217,7 @@ final class UpdateController: NSObject {
     }
 
     func askToRestart(_ o: UpdateCheck.Offer, _ s: UpdateInstaller.Staged) {
-        var info = "Freefall \(o.version) is downloaded and verified. Freefall quits and opens again."
+        var info = "Primus \(o.version) is downloaded and verified. Primus quits and opens again."
         if let note = s.note { info += "\n\n" + note }
         let a = alert("Ready. Restart and install?", info, buttons: ["Restart", "Later"], safeDefault: 1)
         guard a == .alertFirstButtonReturn else { return }
@@ -230,7 +230,7 @@ final class UpdateController: NSObject {
 
     func install(_ s: UpdateInstaller.Staged) {
         guard !appURL.path.contains("/AppTranslocation/") else {
-            return fail("macOS is running Freefall from a temporary copy. Move Freefall to Applications, open it "
+            return fail("macOS is running Primus from a temporary copy. Move Primus to Applications, open it "
                         + "from there, then check again.", releases: nil)
         }
         phase = .installing
@@ -269,8 +269,8 @@ final class UpdateController: NSObject {
 
     func askToRollback() {
         guard let old = installer.rollbackVersion else { return }
-        let a = alert("Go back to Freefall \(old)?",
-                      "Freefall \(current)'s brain did not start twice in a row. Going back restores the version you "
+        let a = alert("Go back to Primus \(old)?",
+                      "Primus \(current)'s brain did not start twice in a row. Going back restores the version you "
                       + "had before the update.", buttons: ["Go back to \(old)", "Keep \(current)"], safeDefault: 1)
         guard a == .alertFirstButtonReturn else { return }
         if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: taskRunning) { return tell(why, releases: nil) }
@@ -288,7 +288,7 @@ final class UpdateController: NSObject {
     // MARK: - Words
 
     func fail(_ words: String, releases: URL?) {
-        if alert("Freefall could not update", words, buttons: releases == nil ? ["OK"] : ["OK", "View releases"])
+        if alert("Primus could not update", words, buttons: releases == nil ? ["OK"] : ["OK", "View releases"])
             == .alertSecondButtonReturn, let releases {
             NSWorkspace.shared.open(releases)
         }

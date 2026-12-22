@@ -1,5 +1,44 @@
 # Freefall for Windows
 
+The native desktop shell is branded **Primus**. The command-line runner and
+the underlying Freefall brain remain available as separate components.
+
+## Primus desktop shell
+
+`primus-windows` is a native Win32 application built in the existing Rust
+Windows crate. It establishes the Windows 11 app entry point and initial
+layout without adding a GUI framework. It uses the existing Python Gemini
+provider through a private JSON-lines bridge, preserving streamed text and
+conversation context. Settings stores the Gemini API key in Windows Credential
+Manager and stores only the selected model in `%APPDATA%\Primus\settings.ini`.
+The key is masked while entered and is passed to the provider process through
+stdin. Default model: `gemini-2.5-flash`. New Chat clears conversation context;
+Stop Generation terminates the provider process. A missing key or provider
+error is shown in the status line and response transcript. The UI does not
+generate mock answers. Local models and computer automation are not connected
+to this shell.
+
+To configure Gemini, launch Primus, open **Settings**, enter a model name and
+paste a Gemini API key, then choose **Save settings**. Leave the key field
+blank to keep an existing key. **Remove API key** deletes it from Credential
+Manager. Get an API key through Google AI Studio.
+
+Build and launch it from the repository root:
+
+```powershell
+cargo build --locked --release --manifest-path clients/Cargo.toml `
+  --target x86_64-pc-windows-msvc -p freefall-windows --bin primus-windows
+& .\clients\target\x86_64-pc-windows-msvc\release\primus-windows.exe
+```
+
+For a checkout build, the provider bridge uses `.venv\Scripts\python.exe`.
+Create the repository's Python virtual environment and install its project
+dependencies before launching. The installed MSI uses its bundled Python
+runtime instead.
+
+Android remains a separate native client. The chat bridge reuses the
+repository's Gemini provider and does not open a listener.
+
 The Windows client: the shared Rust core (`../core`) plus real Windows
 backends. One binary, `freefall-windows`, talks to the brain over the loopback
 WebSocket like the macOS app does.

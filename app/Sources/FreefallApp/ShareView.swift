@@ -2,7 +2,7 @@ import FreefallClient
 import FreefallCore
 import SwiftUI
 
-/// The one plain screen shown once before any frame is sent: what Freefall
+/// The one plain screen shown once before any frame is sent: what Primus
 /// sends, and to whom, with a way to switch to Private mode.
 struct ShareConsent: View {
     @ObservedObject var state: AppState
@@ -61,7 +61,7 @@ struct DisclosureView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 DropMark(size: 28)
-                Text("Before Freefall starts").font(T.title).foregroundStyle(P.ink)
+                Text("Before Primus starts").font(T.title).foregroundStyle(P.ink)
             }
             .padding(.bottom, 14)
             ShareConsent(state: state, accepted: done)
