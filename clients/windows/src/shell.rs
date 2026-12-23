@@ -4,10 +4,11 @@
 //! view is the floating prompt; `crate::floating` adds the orb, tray and shortcut.
 use crate::chat::{Action, Chat, Host, valid_model};
 use crate::conversation::Store;
-use crate::desktop::{self, Facts, Hotkey, Orb, Settings, Shortcut};
+use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortcut};
 use crate::floating::{self, SystemKeys};
 use crate::provider::ImageInput;
 use crate::provider::{self, ChatMessage, ChatProvider, Event};
+use crate::screen_permission::ScreenPermission;
 use freefall_client_core::backend::Capture;
 use freefall_client_core::privacy::CapturePlan;
 use std::{
@@ -22,6 +23,7 @@ use std::{
     },
     thread,
     time::Duration,
+    time::{Instant, SystemTime},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -49,6 +51,7 @@ const WM_INSPECT: u32 = WM_APP + 4;
 /// A second launch asks the running one to show itself.
 const WM_SHOW_MAIN: u32 = WM_APP + 5;
 const ERROR_TIMER: usize = 2;
+const AUTH_TIMER: usize = 3;
 const PROMPT_SIZE: (i32, i32) = (420, 230);
 const PROMPT_TALL: i32 = 420;
 
@@ -83,6 +86,7 @@ struct App {
     rx: Receiver<Reply>,
     capture_epoch: Arc<AtomicU64>,
     settings: Settings,
+    screen_permission: ScreenPermission,
     shortcut: Shortcut,
     /// Why the shortcut is not working, shown in Settings.
     shortcut_error: Option<String>,
@@ -203,6 +207,10 @@ fn refresh_orb() {
             replying: app.chat.is_replying(),
             failed: app.failed,
             paused: app.paused,
+            screen_authorized: app
+                .screen_permission
+                .remaining(Instant::now(), SystemTime::now())
+                .is_some(),
         });
         with_ui(|ui| floating::set_orb(ui.orb, state));
     });
@@ -661,8 +669,21 @@ fn ask(hwnd: HWND, text: &str, screen: bool, from_prompt: bool) {
         }
         if screen && app.host.api_key().is_some() {
             app.pending = Some(text.into());
-            // SAFETY: our own window.
-            let _ = unsafe { PostMessageW(Some(hwnd), WM_INSPECT, WPARAM(0), LPARAM(0)) };
+            if app
+                .screen_permission
+                .authorizes(true, Instant::now(), SystemTime::now())
+            {
+                let request =
+                    serde_json::json!({"type":"inspect","text":app.pending.take().unwrap_or_default()}).to_string();
+                let actions = app.chat.handle(&request, &mut app.host);
+                if actions.iter().any(|a| matches!(a, Action::InspectScreen { .. })) {
+                    hide_for_capture(app);
+                }
+                perform(app, hwnd, actions);
+            } else {
+                // SAFETY: our own window.
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_INSPECT, WPARAM(0), LPARAM(0)) };
+            }
         } else {
             // Without a key, `inspect` only reports that one is needed.
             let kind = if screen { "inspect" } else { "send" };
@@ -674,7 +695,8 @@ fn ask(hwnd: HWND, text: &str, screen: bool, from_prompt: bool) {
     refresh_orb();
 }
 
-/// The permission boundary: nothing is captured unless the user says Yes here.
+/// The permission boundary: each capture follows a direct user request. A temporary
+/// grant only removes this dialog; it never schedules or triggers a capture.
 fn approve_inspection(hwnd: HWND) {
     let mut text = None;
     let mut from_prompt = false;
@@ -686,22 +708,23 @@ fn approve_inspection(hwnd: HWND) {
     refresh_orb();
     let mut asker = hwnd;
     with_ui(|ui| asker = if from_prompt { ui.prompt.hwnd } else { ui.main.hwnd });
-    // SAFETY: a modal dialog on the UI thread; the state is not borrowed.
-    let approved = unsafe {
-        MessageBoxW(
-            Some(asker),
-            w!(
-                "Primus will capture the full primary display and send that screenshot to Gemini for this answer. The image is not saved. Continue?"
-            ),
-            w!("Approve screen inspection"),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    } == IDYES;
+    let duration = screen_approval_dialog(asker);
     APPROVING.set(false);
     with_app(|app| {
-        if !approved {
+        let Some(duration) = duration else {
             emit(app, &serde_json::json!({"type":"permissionDenied"}));
             return;
+        };
+        if let Some(seconds) = duration.seconds() {
+            app.screen_permission
+                .grant(Duration::from_secs(seconds), Instant::now(), SystemTime::now());
+            unsafe {
+                SetTimer(Some(hwnd), AUTH_TIMER, 1000, None);
+            }
+            emit(
+                app,
+                &serde_json::json!({"type":"notice","text":format!("Screen access approved for {}. Captures still happen only when you ask.", duration_label(&duration))}),
+            );
         }
         let request = serde_json::json!({"type":"inspect","text":text}).to_string();
         let actions = app.chat.handle(&request, &mut app.host);
@@ -713,6 +736,81 @@ fn approve_inspection(hwnd: HWND) {
     refresh_orb();
 }
 
+fn duration_label(duration: &CaptureDuration) -> String {
+    match duration {
+        CaptureDuration::AskEveryTime => "this request".into(),
+        CaptureDuration::Minutes(m) | CaptureDuration::CustomMinutes(m) => {
+            if *m == 60 {
+                "1 hour".into()
+            } else {
+                format!("{m} minutes")
+            }
+        }
+    }
+}
+
+fn screen_approval_dialog(parent: HWND) -> Option<CaptureDuration> {
+    use windows::Win32::UI::Controls::*;
+    let custom = load_settings().capture_duration;
+    let custom_text = match custom {
+        CaptureDuration::CustomMinutes(m) => format!("Use preferred duration ({m} minutes)"),
+        _ => "Use preferred duration from Settings".into(),
+    };
+    let labels = [
+        "Allow this request only",
+        "Allow explicit requests for 5 minutes",
+        "Allow explicit requests for 10 minutes",
+        "Allow explicit requests for 15 minutes",
+        "Allow explicit requests for 30 minutes",
+        "Allow explicit requests for 1 hour",
+        custom_text.as_str(),
+    ];
+    let strings: Vec<HSTRING> = labels.iter().map(|s| HSTRING::from(*s)).collect();
+    let buttons: Vec<TASKDIALOG_BUTTON> = strings
+        .iter()
+        .enumerate()
+        .map(|(i, s)| TASKDIALOG_BUTTON {
+            nButtonID: (i + 1) as i32,
+            pszButtonText: PCWSTR(s.as_ptr()),
+        })
+        .collect();
+    let title = HSTRING::from("Approve screen inspection");
+    let instruction = HSTRING::from(
+        "Primus will capture the primary display and send it to Gemini for this answer. The image is not saved.",
+    );
+    let content = HSTRING::from(
+        "A temporary choice allows later screen captures only after you explicitly ask Primus to inspect your screen. It does not enable monitoring.",
+    );
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: parent,
+        dwFlags: TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(instruction.as_ptr()),
+        pszContent: PCWSTR(content.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: 1,
+        ..Default::default()
+    };
+    let mut selected = 0;
+    // SAFETY: strings and button storage live through the modal call; optional outputs are valid.
+    if unsafe { TaskDialogIndirect(&config, Some(&mut selected), None, None) }.is_err() {
+        return None;
+    }
+    match selected {
+        1 => Some(CaptureDuration::AskEveryTime),
+        2 => Some(CaptureDuration::Minutes(5)),
+        3 => Some(CaptureDuration::Minutes(10)),
+        4 => Some(CaptureDuration::Minutes(15)),
+        5 => Some(CaptureDuration::Minutes(30)),
+        6 => Some(CaptureDuration::Minutes(60)),
+        7 => Some(custom),
+        _ => None,
+    }
+}
+
 fn desktop_state(app: &App) -> serde_json::Value {
     serde_json::json!({
         "type":"desktop",
@@ -720,6 +818,9 @@ fn desktop_state(app: &App) -> serde_json::Value {
         "orb":app.settings.orb,
         "activation":if app.settings.open_main { "main" } else { "prompt" },
         "error":app.shortcut_error,
+        "captureDuration":app.settings.capture_duration.setting_value(),
+        "customMinutes":match app.settings.capture_duration { CaptureDuration::CustomMinutes(m)=>m,_=>10 },
+        "authorizationRemaining":app.screen_permission.remaining(Instant::now(),SystemTime::now()).unwrap_or_default().as_secs(),
     })
 }
 
@@ -740,6 +841,22 @@ fn change_desktop(hwnd: HWND, request: &serde_json::Value) {
         app.settings.model = load_settings().model;
         if let Some(orb) = request["orb"].as_bool() {
             app.settings.orb = orb;
+        }
+        if let Some(value) = request["captureDuration"].as_str() {
+            let custom = request["customMinutes"].as_u64().unwrap_or(10).clamp(1, 1440) as u16;
+            app.settings.capture_duration = CaptureDuration::parse(value, custom);
+        }
+        if request["revokeCaptureAuthorization"].as_bool() == Some(true) {
+            app.screen_permission.revoke();
+            unsafe {
+                let _ = KillTimer(Some(hwnd), AUTH_TIMER);
+            }
+            with_ui(|ui| {
+                post(
+                    &ui.main,
+                    &serde_json::json!({"type":"notice","text":"Temporary screen authorization revoked."}),
+                )
+            });
         }
         if let Some(activation) = request["activation"].as_str() {
             app.settings.open_main = activation == "main";
@@ -777,6 +894,7 @@ fn show_menu(hwnd: HWND) {
         &[
             (OPEN, "Open Primus", true),
             (INSPECT, "Ask about screen", !paused),
+            (7, "Revoke screen authorization", true),
             (SETTINGS, "Settings", true),
             (TOGGLE_ORB, if orb { "Hide orb" } else { "Show orb" }, true),
             (
@@ -805,6 +923,7 @@ fn show_menu(hwnd: HWND) {
             open_main();
             with_ui(|ui| post(&ui.main, &serde_json::json!({"type":"openSettings"})));
         }
+        7 => change_desktop(hwnd, &serde_json::json!({"revokeCaptureAuthorization":true})),
         TOGGLE_ORB => change_desktop(hwnd, &serde_json::json!({"orb":!orb})),
         PAUSE => {
             with_app(|app| app.paused = !paused);
@@ -872,6 +991,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             provider::cancel();
             with_app(|app| {
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);
+                app.screen_permission.revoke();
                 app.shortcut.release(&mut SystemKeys(h));
             });
             floating::remove_tray(h);
@@ -928,6 +1048,31 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             // SAFETY: our own timer.
             let _ = unsafe { KillTimer(Some(h), ERROR_TIMER) };
             with_app(|app| app.failed = false);
+            refresh_orb();
+        }
+        WM_TIMER if w.0 == AUTH_TIMER => {
+            let mut expired = false;
+            with_app(|app| {
+                expired = app
+                    .screen_permission
+                    .remaining(Instant::now(), SystemTime::now())
+                    .is_none();
+                if expired {
+                    app.screen_permission.revoke();
+                }
+                emit(app, &desktop_state(app));
+            });
+            if expired {
+                unsafe {
+                    let _ = KillTimer(Some(h), AUTH_TIMER);
+                }
+                with_app(|app| {
+                    emit(
+                        app,
+                        &serde_json::json!({"type":"notice","text":"Screen authorization expired. Primus will ask before the next screen inspection."}),
+                    )
+                });
+            }
             refresh_orb();
         }
         // Explorer restarted and forgot the icon.
@@ -1172,6 +1317,7 @@ fn start() -> Result<(), String> {
                 rx,
                 capture_epoch: Arc::new(AtomicU64::new(0)),
                 settings,
+                screen_permission: ScreenPermission::default(),
                 shortcut,
                 shortcut_error: shortcut_error.clone(),
                 paused: false,

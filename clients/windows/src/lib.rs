@@ -37,6 +37,7 @@ mod credential;
 mod floating;
 #[cfg(windows)]
 pub mod provider;
+pub mod screen_permission;
 #[cfg(windows)]
 pub mod shell;
 #[cfg(windows)]

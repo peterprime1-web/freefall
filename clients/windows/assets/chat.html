@@ -113,6 +113,12 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <select id="s-activation"><option value="prompt">The floating prompt</option><option value="main">The main window</option></select>
     <label><input type="checkbox" id="s-orb"> Show the floating orb</label>
     <button type="button" id="s-reset-orb">Reset orb position</button>
+    <h3>Screen privacy</h3>
+    <div class="fine" id="s-auth-status">Screen capture asks every time.</div>
+    <label for="s-capture-duration">Default authorization duration</label>
+    <select id="s-capture-duration"><option value="ask">Ask every time</option><option value="5">5 minutes</option><option value="10">10 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="custom">Custom duration</option></select>
+    <label for="s-custom-minutes">Custom duration in minutes</label><input id="s-custom-minutes" type="number" min="1" max="1440" value="10">
+    <button type="button" id="s-revoke">Revoke active screen authorization</button>
     <div class="row">
       <button type="button" id="s-remove">Remove key</button>
       <button value="cancel">Cancel</button>
@@ -307,15 +313,22 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-hotkey-error").textContent = desktop.error || "";
     $("s-activation").value = desktop.activation;
     $("s-orb").checked = desktop.orb;
+    $("s-capture-duration").value = desktop.captureDuration || "ask";
+    $("s-custom-minutes").value = desktop.customMinutes || 10;
+    updateAuthorization();
     d.returnValue = "";
     d.onclose = () => {
       if (d.returnValue === "ok") {
         post({type: "settings", model: $("s-model").value, key: $("s-key").value});
-        post({type: "desktop", hotkey: $("s-hotkey").value, orb: $("s-orb").checked, activation: $("s-activation").value});
+        post({type: "desktop", hotkey: $("s-hotkey").value, orb: $("s-orb").checked, activation: $("s-activation").value, captureDuration: $("s-capture-duration").value, customMinutes: Number($("s-custom-minutes").value)});
       }
       $("s-key").value = "";
     };
     d.showModal();
+  }
+  function updateAuthorization() {
+    const seconds = Number(desktop.authorizationRemaining || 0);
+    $("s-auth-status").textContent = seconds > 0 ? `Temporary authorization active: ${Math.ceil(seconds / 60)} minute(s) remaining. Captures occur only after you ask.` : "No temporary authorization. Primus asks before each capture.";
   }
   function send() {
     const text = $("input").value;
@@ -338,7 +351,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "needKey") { toast("Add your Gemini API key to start chatting."); openSettings(); }
     else if (m.type === "permissionDenied") toast("No screenshot was captured or sent.");
     else if (m.type === "notice") toast(m.text);
-    else if (m.type === "desktop") desktop = m;
+    else if (m.type === "desktop") { desktop = m; updateAuthorization(); }
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
 
@@ -352,6 +365,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     if (s) e.target.value = s;
   };
   $("s-reset-orb").onclick = () => post({type: "desktop", resetOrb: true});
+  $("s-revoke").onclick = () => post({type: "desktop", revokeCaptureAuthorization: true});
   $("s-remove").onclick = () => { $("settings").close(); post({type: "removeKey"}); };
   $("toggle").onclick = () => document.body.classList.toggle("closed");
   $("send").onclick = () => state.busy ? post({type: "stop"}) : send();

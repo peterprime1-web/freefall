@@ -20,23 +20,34 @@ shown in the conversation. The UI does not generate mock answers.
 
 **Screen inspection.** Ask about the screen in a message or choose **Ask about
 screen**. Primus displays a native Windows approval prompt that states the
-primary display will be captured and sent to Gemini. Until **Yes** is chosen,
-no capture worker starts. The approved one-shot capture reuses
+primary display will be captured and sent to Gemini. Choose **Allow this
+request only** or a temporary duration (5, 10, 15, 30, or 60 minutes, or the
+preferred Settings duration). A temporary grant only skips later prompts for
+explicit screen-inspection requests; it never captures periodically or in the
+background. The grant is held in memory, expires across system sleep, is
+cleared on restart, and can be revoked from Settings or the tray menu. The orb
+uses a subtle green state while a grant is active. Until a duration is chosen,
+no capture worker starts. The approved capture reuses
 `win::capture::WinCapture`, the existing Windows.Graphics.Capture and WIC JPEG
 path. The image is held in memory, sent through the private bridge to the
 existing Gemini provider as multimodal input, and is not written to disk or
-logged. Choosing **No** captures and sends nothing. Stop or switching chats
+logged. Canceling the approval dialog captures and sends nothing. Stop or switching chats
 cancels the in-flight generation and invalidates pending capture results.
+
+**Screen authorization settings.** Settings includes the preferred duration,
+the remaining time for an active grant, and an immediate revoke button. A
+one-request choice does not create a temporary grant. Authorization state is
+never written to settings or conversation history.
 
 **Background activation.** A floating orb and a tray icon show that Primus is
 running. `Ctrl+Shift+Space` (changeable in Settings) or a click on the orb opens
 a small prompt. Right-click the orb or tray icon for Open, Ask about screen,
 Settings, Show/Hide orb, Pause/Resume and Exit. Closing the main window keeps
 Primus running; **Exit** quits it. The shortcut and orb never capture anything:
-screen questions still need **Yes** in the approval dialog, and Primus hides its
-own windows before the capture. Voice activation is not implemented.
+screen questions still need an explicit request, and Primus hides its own
+windows before the capture. Voice activation is not implemented.
 
-**Computer-use integration points for a later phase.** Primus already has the
+**Computer-use integration points.** Primus already has the
 native UI Automation implementation in `win::ax::WinAx` and the existing
 input path in `win::input::WinInput`, with decisions and safeguards in
 `uia.rs`, `keys.rs`, `hooks.rs`, `winlist.rs`, and `freefall-client-core`'s
@@ -47,6 +58,10 @@ the approved app. Each action session needs an explicit user grant describing
 the target app and permitted operations, clear disclosure before sharing its
 tree or screenshot, and the existing interrupt/takeover handling. A chat
 request alone must never grant click, typing, or background input permission.
+Primus chat does not yet pass UIA trees to Gemini or execute model-proposed
+actions. Adding that requires a typed action planner and a separate,
+target-scoped control grant before the existing backends can safely be exposed
+in chat.
 
 To configure Gemini, launch Primus, open **Settings**, enter a model name and
 paste a Gemini API key, then choose **Save settings**. Leave the key field

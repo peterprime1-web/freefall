@@ -128,6 +128,42 @@ impl Shortcut {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CaptureDuration {
+    #[default]
+    AskEveryTime,
+    Minutes(u16),
+    CustomMinutes(u16),
+}
+impl CaptureDuration {
+    pub fn seconds(&self) -> Option<u64> {
+        match self {
+            Self::AskEveryTime => None,
+            Self::Minutes(m) => Some(u64::from(*m) * 60),
+            Self::CustomMinutes(m) if (1..=1440).contains(m) => Some(u64::from(*m) * 60),
+            Self::CustomMinutes(_) => None,
+        }
+    }
+    pub fn setting_value(&self) -> String {
+        match self {
+            Self::AskEveryTime => "ask".into(),
+            Self::Minutes(m) => m.to_string(),
+            Self::CustomMinutes(_) => "custom".into(),
+        }
+    }
+    pub fn parse(value: &str, custom: u16) -> Self {
+        match value {
+            "5" => Self::Minutes(5),
+            "10" => Self::Minutes(10),
+            "15" => Self::Minutes(15),
+            "30" => Self::Minutes(30),
+            "60" => Self::Minutes(60),
+            "custom" if (1..=1440).contains(&custom) => Self::CustomMinutes(custom),
+            _ => Self::AskEveryTime,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub model: Option<String>,
@@ -136,6 +172,7 @@ pub struct Settings {
     pub orb_position: Option<(i32, i32)>,
     /// The shortcut and orb open the main window instead of the prompt.
     pub open_main: bool,
+    pub capture_duration: CaptureDuration,
 }
 
 impl Default for Settings {
@@ -146,6 +183,7 @@ impl Default for Settings {
             orb: true,
             orb_position: None,
             open_main: false,
+            capture_duration: CaptureDuration::AskEveryTime,
         }
     }
 }
@@ -153,7 +191,7 @@ impl Default for Settings {
 impl Settings {
     pub fn parse(text: &str) -> Self {
         let mut s = Settings::default();
-        let (mut x, mut y) = (None, None);
+        let (mut x, mut y, mut capture, mut custom) = (None, None, "ask", 10u16);
         for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
             match name {
                 "model" => s.model = Some(value.to_string()),
@@ -162,10 +200,13 @@ impl Settings {
                 "orb_x" => x = value.parse().ok(),
                 "orb_y" => y = value.parse().ok(),
                 "activation" => s.open_main = value == "main",
+                "capture_duration" => capture = value,
+                "capture_custom_minutes" => custom = value.parse().unwrap_or(10),
                 _ => {}
             }
         }
         s.orb_position = x.zip(y);
+        s.capture_duration = CaptureDuration::parse(capture, custom);
         s
     }
 
@@ -180,6 +221,10 @@ impl Settings {
             out += &format!("orb_x={x}\norb_y={y}\n");
         }
         out += &format!("activation={}\n", if self.open_main { "main" } else { "prompt" });
+        out += &format!("capture_duration={}\n", self.capture_duration.setting_value());
+        if let CaptureDuration::CustomMinutes(minutes) = &self.capture_duration {
+            out += &format!("capture_custom_minutes={minutes}\n");
+        }
         out
     }
 }
@@ -195,6 +240,7 @@ pub enum Orb {
     Responding,
     Error,
     Paused,
+    Authorized,
 }
 
 /// What is true right now; the orb shows the most important of these.
@@ -207,6 +253,7 @@ pub struct Facts {
     pub replying: bool,
     pub failed: bool,
     pub paused: bool,
+    pub screen_authorized: bool,
 }
 
 impl Orb {
@@ -217,6 +264,7 @@ impl Orb {
             _ if f.busy && f.replying => Orb::Responding,
             _ if f.busy => Orb::Processing,
             _ if f.failed => Orb::Error,
+            _ if f.screen_authorized => Orb::Authorized,
             _ if f.paused => Orb::Paused,
             _ if f.prompt_open => Orb::Activated,
             _ => Orb::Idle,
@@ -251,6 +299,7 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
     use std::f32::consts::TAU;
     let accent: [f32; 3] = match state {
         Orb::Idle | Orb::Activated | Orb::Processing | Orb::Responding => [128.0, 140.0, 255.0],
+        Orb::Authorized => [100.0, 205.0, 160.0],
         Orb::AwaitingApproval => [255.0, 190.0, 80.0],
         Orb::Capturing => [80.0, 220.0, 200.0],
         Orb::Error => [255.0, 100.0, 100.0],
@@ -262,6 +311,7 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
         Orb::AwaitingApproval => 0.25 + 0.45 * wave(1.6),
         Orb::Responding => 0.30 + 0.30 * wave(0.9),
         Orb::Paused => 0.05,
+        Orb::Authorized => 0.18,
         _ => 0.45,
     };
     let half = size as f32 / 2.0;
@@ -305,6 +355,7 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
                 Orb::Paused => f32::from((dx.abs() - 0.13).abs() < 0.05 && dy.abs() < 0.22),
                 Orb::Activated => (1.0 - ((d - 0.34) * 16.0).abs()).max(0.0),
                 Orb::Idle => edge(0.12) * (0.55 + 0.35 * wave(4.0)),
+                Orb::Authorized => edge(0.12) * 0.7,
             };
             for c in &mut rgb {
                 *c += (245.0 - *c) * mark;
@@ -379,9 +430,22 @@ mod tests {
             orb: false,
             orb_position: Some((-1900, 40)),
             open_main: true,
+            capture_duration: CaptureDuration::AskEveryTime,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse("hotkey=nonsense\norb_x=4"), Settings::default());
+    }
+
+    #[test]
+    fn capture_duration_settings_round_trip_and_reject_invalid_values() {
+        let settings = Settings {
+            capture_duration: CaptureDuration::CustomMinutes(73),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::parse(&settings.serialize()), settings);
+        assert_eq!(CaptureDuration::parse("custom", 0), CaptureDuration::AskEveryTime);
+        assert_eq!(CaptureDuration::parse("custom", 1441), CaptureDuration::AskEveryTime);
+        assert_eq!(CaptureDuration::parse("30", 10), CaptureDuration::Minutes(30));
     }
 
     #[test]
