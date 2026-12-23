@@ -248,16 +248,16 @@ fn create_webview(hwnd: HWND) -> webview2_com::Result<(ICoreWebView2Controller, 
         settings.SetAreDevToolsEnabled(false)?;
         settings.SetIsStatusBarEnabled(false)?;
 
-        // The window shows the bundled page only: no navigation, no popups.
+        // The window shows the bundled page only: the first navigation is ours
+        // (NavigateToString), every later one is refused. The address is not
+        // checked, because guessing it wrong leaves a blank window.
         let mut token = 0;
+        let mut loaded = false;
         view.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(|_, args| {
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
-                    let mut uri = PWSTR::null();
-                    args.Uri(&mut uri)?;
-                    let bundled = uri.to_string().is_ok_and(|u| u.starts_with("data:text/html"));
-                    CoTaskMemFree(Some(uri.0.cast()));
-                    args.SetCancel(!bundled)?;
+                    args.SetCancel(loaded)?;
+                    loaded = true;
                 }
                 Ok(())
             })),
