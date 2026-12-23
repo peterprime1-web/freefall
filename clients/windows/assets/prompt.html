@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Primus prompt</title>
+<style>
+:root{--bg:#faf9f6;--card:#fff;--text:#24221f;--dim:#77736a;--line:#e4e1d8;--hover:#e8e5dd;--accent:#6c70e8;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c26;--card:#272734;--text:#ecebf4;--dim:#9b99ac;--line:#3a3a4c;--hover:#32323f;--accent:#808cff;color-scheme:dark}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;gap:10px;padding:14px;overflow:hidden;background:var(--bg);color:var(--text);border:1px solid var(--line);font:14px/1.55 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;animation:in .18s ease-out}
+@keyframes in{from{opacity:0;transform:scale(.94)}}
+button{font:inherit;color:inherit;background:none;border:1px solid var(--line);border-radius:16px;cursor:pointer;padding:5px 12px}
+button:hover{background:var(--hover)}
+:focus-visible{outline:2px solid var(--accent)}
+header{display:flex;align-items:center;gap:8px;font-weight:600}
+header i{width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#dfe2ff,var(--accent) 45%,#171722)}
+textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:9px 12px;resize:none;outline:none;flex:none;height:62px}
+textarea:focus{border-color:var(--accent)}
+#answer{flex:1;min-height:0;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#status{color:var(--dim);font-size:13px}
+footer{display:flex;gap:8px;margin-top:auto}
+#cancel{margin-left:auto}
+</style>
+</head>
+<body>
+<header><i></i>Primus</header>
+<textarea id="input" placeholder="Ask anything" aria-label="Question"></textarea>
+<div id="status" role="status"></div>
+<div id="answer" aria-live="polite"></div>
+<footer>
+  <button id="inspect">Ask about screen</button>
+  <button id="open">Open Primus</button>
+  <button id="cancel">Cancel</button>
+</footer>
+<script>
+(() => {
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const host = window.chrome && window.chrome.webview;
+  const post = m => host && host.postMessage(JSON.stringify(m));
+  let asked = false, partial = "";
+  // Model text is only ever set as text, never parsed as HTML.
+  const show = (status, answer) => { $("status").textContent = status; if (answer !== undefined) $("answer").textContent = answer; };
+  function ask(type, fallback) {
+    const text = $("input").value.trim() || fallback;
+    if (!text) return;
+    asked = true; partial = "";
+    show(type === "inspect" ? "Waiting for your approval" : "Thinking…", "");
+    post({type, text});
+  }
+  const wantsScreen = t => /\b(screen|display|webpage|website|this page|this error)\b/i.test(t) || /what (?:app|application) am i using/i.test(t);
+  function receive(m) {
+    if (m.type === "reset") { asked = false; partial = ""; $("input").value = ""; show("", ""); }
+    else if (m.type === "open") $("input").focus();
+    else if (m.type === "askScreen") $("inspect").click();
+    else if (m.type === "notice") show(m.text);
+    else if (!asked) return;
+    else if (m.type === "needKey") show("Add your Gemini API key: Open Primus, then Settings.");
+    else if (m.type === "permissionDenied") show("No screenshot was captured or sent.");
+    else if (m.type === "accepted") { $("input").value = ""; show("Thinking…"); }
+    else if (m.type === "delta") { partial += m.text; show("", partial); $("answer").scrollTop = $("answer").scrollHeight; }
+    else if (m.type === "state" && !m.busy) {
+      const last = m.messages[m.messages.length - 1];
+      // A failed request leaves its notice in place.
+      if (last && last.role === "assistant") show("", last.content);
+    }
+  }
+  $("inspect").onclick = () => ask("inspect", "What's on my screen?");
+  $("open").onclick = () => post({type: "openMain"});
+  $("cancel").onclick = () => post({type: "cancel"});
+  document.onkeydown = e => {
+    if (e.key === "Escape") post({type: "cancel"});
+    else if (e.target === $("input") && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      ask(wantsScreen($("input").value) ? "inspect" : "send");
+    }
+  };
+  if (host) host.addEventListener("message", e => receive(e.data));
+})();
+</script>
+</body>
+</html>

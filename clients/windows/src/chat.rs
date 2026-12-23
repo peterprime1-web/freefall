@@ -218,6 +218,15 @@ impl Chat {
         ]
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Part of the current reply has arrived.
+    pub fn is_replying(&self) -> bool {
+        self.busy && !self.partial.is_empty()
+    }
+
     pub fn delta(&mut self, generation: u64, text: &str) -> Vec<Action> {
         if generation != self.generation || !self.busy {
             return vec![];

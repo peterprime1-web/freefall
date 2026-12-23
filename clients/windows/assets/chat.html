@@ -16,6 +16,8 @@ button{font:inherit;color:inherit;background:none;border:0;border-radius:8px;cur
 button:hover{background:var(--hover)}
 input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;width:100%;outline:none}
 input:focus{border-color:var(--accent)}
+input[type=checkbox]{width:auto}
+select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px;width:100%}
 :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block}
 aside{width:264px;flex:none;display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--side);border-right:1px solid var(--line)}
@@ -65,7 +67,7 @@ textarea{flex:1;font:inherit;color:inherit;background:none;border:0;outline:none
 #inspect{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--bg);color:var(--dim);padding:8px 12px;border-radius:18px;white-space:nowrap}
 #inspect:hover{color:var(--text);background:var(--hover)}
 .fine{text-align:center;color:var(--dim);font-size:12px;margin-top:8px}
-dialog{border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--text);width:min(420px,92vw);padding:22px}
+dialog{max-height:92vh;overflow-y:auto;border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--text);width:min(420px,92vw);padding:22px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h2{margin:0 0 12px;font-size:18px}
 dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
@@ -105,6 +107,12 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <h2>Settings</h2>
     <label for="s-model">Gemini model</label><input id="s-model" autocomplete="off" spellcheck="false">
     <label for="s-key">Gemini API key</label><input id="s-key" type="password" autocomplete="off">
+    <label for="s-hotkey">Global shortcut (click, then press the keys)</label><input id="s-hotkey" readonly>
+    <div id="s-hotkey-error" class="fine"></div>
+    <label for="s-activation">The shortcut and orb open</label>
+    <select id="s-activation"><option value="prompt">The floating prompt</option><option value="main">The main window</option></select>
+    <label><input type="checkbox" id="s-orb"> Show the floating orb</label>
+    <button type="button" id="s-reset-orb">Reset orb position</button>
     <div class="row">
       <button type="button" id="s-remove">Remove key</button>
       <button value="cancel">Cancel</button>
@@ -138,6 +146,12 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
 
   let state = {conversations: [], messages: [], busy: false, partial: "", model: "", hasKey: false};
   let live = null, frame = 0, toastTimer = 0;
+  let desktop = {hotkey: "Ctrl+Shift+Space", orb: true, activation: "prompt", error: null};
+  function shortcutFrom(e) {
+    const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
+    const m = e.code.match(/^(?:Key([A-Z])|Digit([0-9])|(F[0-9]{1,2})|(Space|Enter))$/);
+    return m && (e.ctrlKey || e.altKey || e.metaKey) ? [...mods, m[1] || m[2] || m[3] || m[4]].join("+") : null;
+  }
 
   // Markdown is built as DOM nodes with textContent: model text is never parsed as HTML.
   function inline(parent, text) {
@@ -289,9 +303,16 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-key").value = "";
     $("s-key").placeholder = state.hasKey ? "Saved. Leave blank to keep it" : "Paste your key";
     $("s-remove").hidden = !state.hasKey;
+    $("s-hotkey").value = desktop.hotkey;
+    $("s-hotkey-error").textContent = desktop.error || "";
+    $("s-activation").value = desktop.activation;
+    $("s-orb").checked = desktop.orb;
     d.returnValue = "";
     d.onclose = () => {
-      if (d.returnValue === "ok") post({type: "settings", model: $("s-model").value, key: $("s-key").value});
+      if (d.returnValue === "ok") {
+        post({type: "settings", model: $("s-model").value, key: $("s-key").value});
+        post({type: "desktop", hotkey: $("s-hotkey").value, orb: $("s-orb").checked, activation: $("s-activation").value});
+      }
       $("s-key").value = "";
     };
     d.showModal();
@@ -317,11 +338,20 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "needKey") { toast("Add your Gemini API key to start chatting."); openSettings(); }
     else if (m.type === "permissionDenied") toast("No screenshot was captured or sent.");
     else if (m.type === "notice") toast(m.text);
+    else if (m.type === "desktop") desktop = m;
+    else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
 
   $("new").onclick = () => { post({type: "new"}); $("input").focus(); };
   $("search").oninput = e => post({type: "search", term: e.target.value});
   $("open-settings").onclick = openSettings;
+  $("s-hotkey").onkeydown = e => {
+    if (e.key === "Tab" || e.key === "Escape") return;
+    e.preventDefault();
+    const s = shortcutFrom(e);
+    if (s) e.target.value = s;
+  };
+  $("s-reset-orb").onclick = () => post({type: "desktop", resetOrb: true});
   $("s-remove").onclick = () => { $("settings").close(); post({type: "removeKey"}); };
   $("toggle").onclick = () => document.body.classList.toggle("closed");
   $("send").onclick = () => state.busy ? post({type: "stop"}) : send();

@@ -24,6 +24,7 @@ pub mod background;
 pub mod brain;
 pub mod chat;
 pub mod conversation;
+pub mod desktop;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
@@ -32,6 +33,8 @@ pub mod winlist;
 
 #[cfg(windows)]
 mod credential;
+#[cfg(windows)]
+mod floating;
 #[cfg(windows)]
 pub mod provider;
 #[cfg(windows)]

@@ -28,6 +28,14 @@ existing Gemini provider as multimodal input, and is not written to disk or
 logged. Choosing **No** captures and sends nothing. Stop or switching chats
 cancels the in-flight generation and invalidates pending capture results.
 
+**Background activation.** A floating orb and a tray icon show that Primus is
+running. `Ctrl+Shift+Space` (changeable in Settings) or a click on the orb opens
+a small prompt. Right-click the orb or tray icon for Open, Ask about screen,
+Settings, Show/Hide orb, Pause/Resume and Exit. Closing the main window keeps
+Primus running; **Exit** quits it. The shortcut and orb never capture anything:
+screen questions still need **Yes** in the approval dialog, and Primus hides its
+own windows before the capture. Voice activation is not implemented.
+
 **Computer-use integration points for a later phase.** Primus already has the
 native UI Automation implementation in `win::ax::WinAx` and the existing
 input path in `win::input::WinInput`, with decisions and safeguards in
