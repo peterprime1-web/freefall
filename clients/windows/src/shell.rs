@@ -3,6 +3,7 @@
 //! `crate::chat` decides, and the Gemini provider bridge generates. A second
 //! view is the floating prompt; `crate::floating` adds the orb, tray and shortcut.
 use crate::chat::{Action, Chat, Host, valid_model};
+use crate::computer::{self, ControlPermission, Key as ComputerKey, Plan as ComputerPlan, Scroll, StepAction};
 use crate::conversation::Store;
 use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortcut};
 use crate::floating::{self, SystemKeys};
@@ -10,7 +11,10 @@ use crate::provider::ImageInput;
 use crate::provider::{self, ChatMessage, ChatProvider, Event};
 use crate::screen_permission::ScreenPermission;
 use freefall_client_core::backend::Capture;
-use freefall_client_core::privacy::CapturePlan;
+use freefall_client_core::backend::{Accessibility, AxAction, Input};
+use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::privacy::{self, CapturePlan, TargetBinding};
+use freefall_client_core::protocol::Mode;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     fs,
@@ -50,6 +54,8 @@ const WM_PROVIDER: u32 = WM_APP + 1;
 const WM_INSPECT: u32 = WM_APP + 4;
 /// A second launch asks the running one to show itself.
 const WM_SHOW_MAIN: u32 = WM_APP + 5;
+const WM_COMPUTER: u32 = WM_APP + 6;
+const WM_APPROVE_PLAN: u32 = WM_APP + 7;
 const ERROR_TIMER: usize = 2;
 const AUTH_TIMER: usize = 3;
 const PROMPT_SIZE: (i32, i32) = (420, 230);
@@ -77,6 +83,33 @@ enum Reply {
         turns: Vec<(String, String)>,
         result: Result<ImageInput, String>,
     },
+    ComputerPlanned {
+        generation: u64,
+        token: u64,
+        target: TargetBinding,
+        target_hwnd: isize,
+        elements: Vec<freefall_client_core::protocol::AxElement>,
+        result: Result<ComputerPlan, String>,
+    },
+    ComputerProgress(u64, String),
+    ComputerFinished(u64, u64, Result<String, String>),
+}
+
+struct PendingComputer {
+    generation: u64,
+    model: String,
+    key: String,
+    instruction: String,
+    target_hwnd: isize,
+}
+
+struct PendingPlan {
+    generation: u64,
+    token: u64,
+    target: TargetBinding,
+    target_hwnd: isize,
+    elements: Vec<freefall_client_core::protocol::AxElement>,
+    plan: ComputerPlan,
 }
 
 struct App {
@@ -87,6 +120,12 @@ struct App {
     capture_epoch: Arc<AtomicU64>,
     settings: Settings,
     screen_permission: ScreenPermission,
+    control_permission: ControlPermission,
+    control_awaiting: bool,
+    control_target_name: Option<String>,
+    pending_computer: Option<PendingComputer>,
+    pending_plan: Option<PendingPlan>,
+    control_executing: bool,
     shortcut: Shortcut,
     /// Why the shortcut is not working, shown in Settings.
     shortcut_error: Option<String>,
@@ -123,6 +162,7 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static UI: OnceCell<Ui> = const { OnceCell::new() };
     static APPROVING: Cell<bool> = const { Cell::new(false) };
+    static CONTROL_APPROVING: Cell<bool> = const { Cell::new(false) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -187,12 +227,22 @@ fn focus(view: &View) {
 }
 
 fn open_main() {
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut main_hwnd = HWND::default();
+    let mut prompt_hwnd = HWND::default();
+    let mut orb_hwnd = HWND::default();
     with_ui(|ui| {
+        main_hwnd = ui.main.hwnd;
+        prompt_hwnd = ui.prompt.hwnd;
+        orb_hwnd = ui.orb;
         // SAFETY: a plain query.
         let minimized = unsafe { IsIconic(ui.main.hwnd) }.as_bool();
         reveal(&ui.main, if minimized { SW_RESTORE } else { SW_SHOW });
         focus(&ui.main);
     });
+    if !foreground.0.is_null() && foreground != main_hwnd && foreground != prompt_hwnd && foreground != orb_hwnd {
+        with_app(|app| app.previous = foreground.0 as isize);
+    }
 }
 
 fn refresh_orb() {
@@ -211,6 +261,8 @@ fn refresh_orb() {
                 .screen_permission
                 .remaining(Instant::now(), SystemTime::now())
                 .is_some(),
+            control_awaiting: app.control_awaiting || CONTROL_APPROVING.get(),
+            control_executing: app.control_executing,
         });
         with_ui(|ui| floating::set_orb(ui.orb, state));
     });
@@ -287,7 +339,14 @@ fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
             Action::Cancel => {
                 provider::cancel();
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);
+                app.control_permission.revoke();
+                app.control_executing = false;
+                app.pending_computer = None;
+                app.pending_plan = None;
+                app.control_awaiting = false;
+                app.control_target_name = None;
                 restore_after_capture(app);
+                emit(app, &desktop_state(app));
             }
             Action::InspectScreen {
                 generation,
@@ -313,6 +372,23 @@ fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
                 key,
                 turns,
             } => generate(app.tx.clone(), hwnd, generation, model, key, turns),
+            Action::PlanComputer {
+                generation,
+                model,
+                key,
+                instruction,
+                target_hwnd,
+            } => {
+                app.pending_computer = Some(PendingComputer {
+                    generation,
+                    model,
+                    key,
+                    instruction,
+                    target_hwnd,
+                });
+                app.control_awaiting = true;
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_COMPUTER, WPARAM(0), LPARAM(0)) };
+            }
         }
     }
 }
@@ -449,6 +525,280 @@ fn capture_screen(
     }
 }
 
+fn computer_prompt(instruction: &str, title: &str, elements: &[freefall_client_core::protocol::AxElement]) -> String {
+    let table = serde_json::to_string(elements).unwrap_or_else(|_| "[]".into());
+    format!(
+        "You are Primus, preparing a Windows computer task. User instruction: {instruction}\nTarget application: {title}\nAccessible controls, numbered exactly as shown: {table}\n\
+Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"scroll\"|\"key\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"key\":\"tab\"|\"escape\"|\"enter\"}}]}}. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
+    )
+}
+
+fn computer_target(
+    raw_hwnd: isize,
+    primus_pid: u32,
+) -> Result<(TargetBinding, HWND, String, [f64; 4], [u32; 2]), String> {
+    let hwnd = crate::win::probe::hwnd(raw_hwnd);
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err("The selected app is no longer available. Refresh the app list and try again.".into());
+    }
+    let listed = crate::win::probe::windows()
+        .into_iter()
+        .any(|(listed_hwnd, info)| listed_hwnd == raw_hwnd && info.on_screen);
+    if !listed {
+        return Err(
+            "The selected app is minimized, hidden, or no longer available. Restore it and refresh the app list."
+                .into(),
+        );
+    }
+    let (pid, root) = crate::win::probe::owner_of(hwnd);
+    if pid == 0 || pid == primus_pid {
+        return Err("Primus could not identify the selected app to control.".into());
+    }
+    let image = crate::win::probe::image_path(pid).ok_or("Could not identify the target application.")?;
+    if crate::winlist::exe_matches(&image, "WindowsTerminal") || crate::winlist::is_frame_host_image(&image) {
+        return Err("This application window can contain other apps, so Primus will not inspect or control it. Open the app in its own window and try again.".into());
+    }
+    let start_time = crate::win::probe::start_time(pid).ok_or("The target application exited.")?;
+    let target = TargetBinding { pid, start_time };
+    let h = crate::win::probe::hwnd(root);
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(h, &mut rect) }.map_err(|_| "Could not read the target app window bounds.")?;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 || width > 32768 || height > 32768 {
+        return Err("The target app has invalid window bounds.".into());
+    }
+    let frame = [width as u32, height as u32];
+    let region = [rect.left as f64, rect.top as f64, width as f64, height as f64];
+    let title = crate::win::probe::title(root);
+    Ok((target, h, if title.is_empty() { image } else { title }, region, frame))
+}
+
+/// Visible app windows the user can target without bringing them to the front.
+/// The HWND is only a picker token; `computer_target` revalidates it, its owner,
+/// visibility, process instance, and supported app class before UIA reads.
+fn computer_target_choices() -> Vec<serde_json::Value> {
+    let primus_pid = std::process::id();
+    crate::win::probe::windows()
+        .into_iter()
+        .filter(|(_, info)| info.on_screen && info.owner.pid != primus_pid)
+        .filter_map(|(raw_hwnd, info)| {
+            let image = crate::win::probe::image_path(info.owner.pid)?;
+            if crate::winlist::exe_matches(&image, "WindowsTerminal") || crate::winlist::is_frame_host_image(&image) {
+                return None;
+            }
+            let title = crate::win::probe::title(raw_hwnd);
+            if title.trim().is_empty() {
+                return None;
+            }
+            let executable = image.rsplit(['\\', '/']).next().unwrap_or(&image);
+            Some(serde_json::json!({
+                "target":raw_hwnd.to_string(),
+                "label":format!("{title} — {executable}"),
+            }))
+        })
+        .collect()
+}
+
+fn read_computer_tree(
+    ax: &mut crate::win::ax::WinAx,
+    target: TargetBinding,
+    hwnd: HWND,
+) -> Result<
+    (
+        Vec<freefall_client_core::privacy::AxNode>,
+        Vec<freefall_client_core::protocol::AxElement>,
+    ),
+    String,
+> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|_| "The target app window closed.")?;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 || crate::win::probe::start_time(target.pid) != Some(target.start_time) {
+        return Err("The target app changed or closed.".into());
+    }
+    let region = [rect.left as f64, rect.top as f64, width as f64, height as f64];
+    let frame = [width as u32, height as u32];
+    let tree = ax.tree(target, region, frame)?;
+    let (elements, _) = privacy::element_table(&tree, target, frame);
+    Ok((tree, elements))
+}
+
+fn plan_computer(
+    tx: Sender<Reply>,
+    epoch: Arc<AtomicU64>,
+    owner: HWND,
+    generation: u64,
+    token: u64,
+    model: String,
+    key: String,
+    instruction: String,
+    target_hwnd: isize,
+    primus_pid: u32,
+) {
+    let window = owner.0 as usize;
+    let wake = move || unsafe {
+        let _ = PostMessageW(Some(HWND(window as *mut _)), WM_PROVIDER, WPARAM(0), LPARAM(0));
+    };
+    let worker_tx = tx.clone();
+    let launched = thread::Builder::new()
+        .name("primus-computer-plan".into())
+        .spawn(move || {
+            let result = (|| {
+                if !capture_token_current(&epoch, token) {
+                    return Err("Computer task canceled.".into());
+                }
+                crate::win::init()?;
+                let (target, hwnd, title, region, frame) = computer_target(target_hwnd, primus_pid)?;
+                let mut ax = crate::win::ax::WinAx::new(false)?;
+                let (_, elements) = {
+                    let tree = ax.tree(target, region, frame)?;
+                    let (elements, _) = privacy::element_table(&tree, target, frame);
+                    (tree, elements)
+                };
+                if elements.is_empty() {
+                    return Err(
+                        "Primus could not find accessible controls in that app. Try asking about its screen instead."
+                            .into(),
+                    );
+                }
+                if !capture_token_current(&epoch, token) {
+                    return Err("Computer task canceled.".into());
+                }
+                let prompt = computer_prompt(&instruction, &title, &elements);
+                let messages = [ChatMessage {
+                    role: "user".into(),
+                    content: prompt,
+                }];
+                let mut raw = String::new();
+                let mut provider_error = None;
+                let mut complete = false;
+                let mut emit = |event| match event {
+                    Event::Delta(text) => raw.push_str(&text),
+                    Event::Complete => complete = true,
+                    Event::Error(error) => provider_error = Some(error),
+                };
+                provider::GeminiProvider.stream(&model, &key, &messages, &mut emit)?;
+                if let Some(error) = provider_error {
+                    return Err(error);
+                }
+                if !complete {
+                    return Err("Gemini ended before returning a computer plan.".into());
+                }
+                if !capture_token_current(&epoch, token) {
+                    return Err("Computer task canceled.".into());
+                }
+                let plan = computer::parse_plan(&raw, &elements)?;
+                if plan.steps.is_empty() {
+                    return Err(plan.summary);
+                }
+                Ok((target, hwnd.0 as isize, elements, plan))
+            })();
+            let reply = match result {
+                Ok((target, target_hwnd, elements, plan)) => Reply::ComputerPlanned {
+                    generation,
+                    token,
+                    target,
+                    target_hwnd,
+                    elements,
+                    result: Ok(plan),
+                },
+                Err(error) => Reply::ComputerPlanned {
+                    generation,
+                    token,
+                    target: TargetBinding { pid: 0, start_time: 0 },
+                    target_hwnd,
+                    elements: Vec::new(),
+                    result: Err(error),
+                },
+            };
+            if capture_token_current(&epoch, token) {
+                let _ = worker_tx.send(reply);
+                wake();
+            }
+        });
+    if launched.is_err() {
+        let _ = tx.send(Reply::ComputerFinished(
+            generation,
+            token,
+            Err("Could not start the computer-planning worker.".into()),
+        ));
+        wake();
+    }
+}
+
+fn execute_computer_plan(
+    tx: Sender<Reply>,
+    epoch: Arc<AtomicU64>,
+    owner: HWND,
+    generation: u64,
+    token: u64,
+    target: TargetBinding,
+    permission: ControlPermission,
+    target_hwnd: isize,
+    elements: Vec<freefall_client_core::protocol::AxElement>,
+    plan: ComputerPlan,
+) {
+    let window = owner.0 as usize;
+    let wake = move || unsafe {
+        let _ = PostMessageW(Some(HWND(window as *mut _)), WM_PROVIDER, WPARAM(0), LPARAM(0));
+    };
+    let worker_tx = tx.clone();
+    let launched = thread::Builder::new().name("primus-computer-actions".into()).spawn(move || {
+        let result = (|| {
+            crate::win::init()?;
+            let hwnd = crate::win::probe::hwnd(target_hwnd);
+            let mut ax = crate::win::ax::WinAx::new(true)?;
+            let mut input = crate::win::input::WinInput::default();
+            let mut completed = 0usize;
+            for (i, step) in plan.steps.iter().enumerate() {
+                if !permission.authorizes(target) || !capture_token_current(&epoch, token) { return Err("Computer task stopped or control permission was revoked.".into()); }
+                let text = format!("Step {} of {}: {}", i + 1, plan.steps.len(), step.reason);
+                let _ = worker_tx.send(Reply::ComputerProgress(token, text)); wake();
+                let (_, before) = read_computer_tree(&mut ax, target, hwnd)?;
+                let original = elements.iter().find(|e| e.n == Some(step.element)).ok_or("Planned UI element is missing.")?;
+                let current = computer::find_revalidated_element(original, &before)?;
+                let outcome = match &step.action {
+                    StepAction::Press => ax.act(target, &current, &AxAction::Press)?.to_string(),
+                    StepAction::Focus => ax.act(target, &current, &AxAction::Focus)?.to_string(),
+                    StepAction::Type(text) => ax.act(target, &current, &AxAction::Insert(text.clone()))?.to_string(),
+                    StepAction::Scroll { direction, notches } => {
+                        let mut r = RECT::default(); unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|_| "The target app window closed.")?;
+                        let dy = match direction { Scroll::Up => i64::from(*notches), Scroll::Down => -i64::from(*notches) };
+                        input.post(&[PlannedEvent::MouseMove { x:(r.left + current.x as i32 + current.w as i32/2) as f64, y:(r.top + current.y as i32 + current.h as i32/2) as f64 }, PlannedEvent::Scroll { dx:0, dy }], Mode::Background, Some(target))?.to_string()
+                    }
+                    StepAction::Key(key) => {
+                        let key = match key { ComputerKey::Tab => "tab", ComputerKey::Escape => "escape", ComputerKey::Enter => "enter" };
+                        input.post(&[PlannedEvent::KeyDown { key:key.into() }, PlannedEvent::KeyUp { key:key.into() }], Mode::Background, Some(target))?.to_string()
+                    }
+                };
+                if !capture_token_current(&epoch, token) { return Err("Computer task stopped.".into()); }
+                thread::sleep(Duration::from_millis(250));
+                let (_, after) = read_computer_tree(&mut ax, target, hwnd)?;
+                let verified = match &step.action {
+                    StepAction::Type(text) => computer::find_revalidated_element(original, &after).is_ok_and(|e| e.value.as_deref() == Some(text.as_str())),
+                    _ => before != after,
+                };
+                if !verified {
+                    return Ok(format!("Primus performed {completed} verified step(s). The last action ({outcome}) was sent, but its result could not be verified. The task stopped here."));
+                }
+                completed += 1;
+            }
+            Ok(format!("Completed and verified all {} computer action(s) in the selected app.", plan.steps.len()))
+        })();
+        let _ = worker_tx.send(Reply::ComputerFinished(generation, token, result)); wake();
+    });
+    if launched.is_err() {
+        let _ = tx.send(Reply::ComputerFinished(
+            generation,
+            token,
+            Err("Could not start the computer-action worker.".into()),
+        ));
+        wake();
+    }
+}
+
 #[cfg(test)]
 mod screen_tests {
     use super::*;
@@ -545,6 +895,78 @@ fn drain(app: &mut App, hwnd: HWND) {
                             .finished(generation, Some(format!("Screen capture failed: {error}")), &app.host)
                     }
                 }
+            }
+            Reply::ComputerPlanned {
+                generation,
+                token,
+                target,
+                target_hwnd,
+                elements,
+                result,
+            } => {
+                if token != app.capture_epoch.load(Ordering::SeqCst) {
+                    continue;
+                }
+                match result {
+                    Ok(plan) => {
+                        app.pending_plan = Some(PendingPlan {
+                            generation,
+                            token,
+                            target,
+                            target_hwnd,
+                            elements,
+                            plan,
+                        });
+                        app.control_awaiting = true;
+                        let _ = unsafe { PostMessageW(Some(hwnd), WM_APPROVE_PLAN, WPARAM(0), LPARAM(0)) };
+                        vec![
+                            Action::Emit(
+                                serde_json::json!({"type":"notice","text":"Gemini prepared a typed plan. Review and approve it in the native dialog before any control action."}),
+                            ),
+                            Action::Emit(desktop_state(app)),
+                        ]
+                    }
+                    Err(error) => {
+                        app.failed = true;
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), ERROR_TIMER, 4000, None);
+                        }
+                        app.control_awaiting = false;
+                        app.control_target_name = None;
+                        app.chat.finished(generation, Some(error), &app.host)
+                    }
+                }
+            }
+            Reply::ComputerProgress(token, text) => {
+                if token != app.capture_epoch.load(Ordering::SeqCst) || !app.chat.is_busy() {
+                    continue;
+                }
+                vec![Action::Emit(serde_json::json!({"type":"notice","text":text}))]
+            }
+            Reply::ComputerFinished(generation, token, result) => {
+                if token != app.capture_epoch.load(Ordering::SeqCst) {
+                    continue;
+                }
+                app.control_permission.revoke();
+                app.control_executing = false;
+                app.control_awaiting = false;
+                app.control_target_name = None;
+                let mut actions = match result {
+                    Ok(text) => {
+                        let mut out = app.chat.delta(generation, &text);
+                        out.extend(app.chat.finished(generation, None, &app.host));
+                        out
+                    }
+                    Err(error) => {
+                        app.failed = true;
+                        unsafe {
+                            let _ = SetTimer(Some(hwnd), ERROR_TIMER, 4000, None);
+                        }
+                        app.chat.finished(generation, Some(error), &app.host)
+                    }
+                };
+                actions.push(Action::Emit(desktop_state(app)));
+                actions
             }
         };
         perform(app, hwnd, actions);
@@ -736,6 +1158,268 @@ fn approve_inspection(hwnd: HWND) {
     refresh_orb();
 }
 
+fn finish_computer_error(app: &mut App, hwnd: HWND, generation: u64, error: String) {
+    app.control_awaiting = false;
+    app.control_executing = false;
+    app.control_permission.revoke();
+    let actions = app.chat.finished(generation, Some(error), &app.host);
+    perform(app, hwnd, actions);
+}
+
+fn approve_computer_inspection(hwnd: HWND) {
+    let mut pending = None;
+    with_app(|app| pending = app.pending_computer.take());
+    let Some(pending) = pending else { return };
+    if !with_chat_busy() {
+        with_app(|app| app.control_awaiting = false);
+        return;
+    }
+    if pending.target_hwnd == 0 {
+        with_app(|app| {
+            finish_computer_error(
+                app,
+                hwnd,
+                pending.generation,
+                "No target app was recorded. Activate Primus from the app you want to use, then try again.".into(),
+            )
+        });
+        refresh_orb();
+        return;
+    }
+    let target_name = crate::win::probe::title(pending.target_hwnd);
+    let name = if target_name.is_empty() {
+        "the app you last used"
+    } else {
+        target_name.as_str()
+    };
+    CONTROL_APPROVING.set(true);
+    refresh_orb();
+    let disclosure = format!(
+        "Primus will inspect accessible controls and visible text in {name}, then send that UI information and your instruction to Gemini to prepare a plan. Password fields and their contents are excluded. No screen capture is used. Continue?"
+    );
+    let approved = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(disclosure),
+            w!("Allow UI inspection for this task?"),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    } == IDOK;
+    CONTROL_APPROVING.set(false);
+    if !approved {
+        with_app(|app| {
+            finish_computer_error(
+                app,
+                hwnd,
+                pending.generation,
+                "Computer task canceled. No UI information was sent.".into(),
+            )
+        });
+        refresh_orb();
+        return;
+    }
+    let (tx, epoch, token, primus_pid) = {
+        let mut data = None;
+        with_app(|app| {
+            if app.chat.is_busy() {
+                let token = app.capture_epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                app.control_target_name = Some(name.to_string());
+                data = Some((
+                    app.tx.clone(),
+                    app.capture_epoch.clone(),
+                    token,
+                    crate::win::probe::pid_of(hwnd),
+                ));
+            }
+        });
+        let Some(data) = data else { return };
+        data
+    };
+    plan_computer(
+        tx,
+        epoch,
+        hwnd,
+        pending.generation,
+        token,
+        pending.model,
+        pending.key,
+        pending.instruction,
+        pending.target_hwnd,
+        primus_pid,
+    );
+    with_app(|app| {
+        emit(
+            app,
+            &serde_json::json!({"type":"notice","text":format!("Inspecting accessible controls in {name} and preparing a typed plan…")}),
+        )
+    });
+    refresh_orb();
+}
+
+fn with_chat_busy() -> bool {
+    let mut busy = false;
+    with_app(|app| busy = app.chat.is_busy());
+    busy
+}
+
+fn step_description(step: &computer::Step, elements: &[freefall_client_core::protocol::AxElement]) -> String {
+    let target = elements.iter().find(|e| e.n == Some(step.element));
+    let label = target
+        .and_then(|e| e.title.as_deref().or(e.label.as_deref()))
+        .unwrap_or("unnamed control");
+    let action = match &step.action {
+        StepAction::Press => format!("click {label:?}"),
+        StepAction::Focus => format!("focus {label:?}"),
+        StepAction::Type(text) => format!("type {} character(s) into {label:?}", text.chars().count()),
+        StepAction::Scroll { direction, notches } => format!("scroll {direction:?} {notches} notch(es) at {label:?}"),
+        StepAction::Key(key) => format!("press {key:?}"),
+    };
+    format!("{action}: {}", step.reason)
+}
+
+fn approve_computer_plan(hwnd: HWND) {
+    let mut pending = None;
+    with_app(|app| pending = app.pending_plan.take());
+    let Some(pending) = pending else { return };
+    if !capture_token_current(&with_epoch(), pending.token) || !with_chat_busy() {
+        with_app(|app| app.control_awaiting = false);
+        refresh_orb();
+        return;
+    }
+    let lines = pending
+        .plan
+        .steps
+        .iter()
+        .map(|step| step_description(step, &pending.elements))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!(
+        "Gemini proposes this task in {} step(s):\n{}\n\n{}\n\nAllow Primus to interact with this app for this task? You can stop it at any time.",
+        pending.plan.steps.len(),
+        pending.plan.summary,
+        lines
+    );
+    CONTROL_APPROVING.set(true);
+    refresh_orb();
+    let approved = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(prompt),
+            w!("Approve computer-control plan?"),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    } == IDOK;
+    if approved {
+        for step in pending
+            .plan
+            .steps
+            .iter()
+            .filter(|step| computer::consequential_step(step, &pending.elements))
+        {
+            let question = format!(
+                "This step may have an important effect:\n\n{}\n\nAllow this consequential action?",
+                step_description(step, &pending.elements)
+            );
+            if unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(question),
+                    w!("Confirm consequential action"),
+                    MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+                )
+            } != IDOK
+            {
+                CONTROL_APPROVING.set(false);
+                with_app(|app| {
+                    finish_computer_error(
+                        app,
+                        hwnd,
+                        pending.generation,
+                        "Consequential action was not approved. No further computer actions were performed.".into(),
+                    )
+                });
+                refresh_orb();
+                return;
+            }
+        }
+    }
+    CONTROL_APPROVING.set(false);
+    if !approved {
+        with_app(|app| {
+            finish_computer_error(
+                app,
+                hwnd,
+                pending.generation,
+                "Computer-control plan canceled. No actions were performed.".into(),
+            )
+        });
+        refresh_orb();
+        return;
+    }
+    let mut launched = None;
+    with_app(|app| {
+        if app.chat.is_busy() && capture_token_current(&app.capture_epoch, pending.token) {
+            app.control_permission.grant(pending.target);
+            app.control_awaiting = false;
+            app.control_executing = true;
+            app.control_target_name = Some(crate::win::probe::title(pending.target_hwnd));
+            launched = Some((app.tx.clone(), app.capture_epoch.clone(), app.control_permission));
+            emit(
+                app,
+                &serde_json::json!({"type":"notice","text":"Computer-control permission granted for this task only. Working through the approved steps…"}),
+            );
+            emit(app, &desktop_state(app));
+        }
+    });
+    if let Some((tx, epoch, permission)) = launched {
+        execute_computer_plan(
+            tx,
+            epoch,
+            hwnd,
+            pending.generation,
+            pending.token,
+            pending.target,
+            permission,
+            pending.target_hwnd,
+            pending.elements,
+            pending.plan,
+        );
+    }
+    refresh_orb();
+}
+
+fn with_epoch() -> Arc<AtomicU64> {
+    let mut epoch = None;
+    with_app(|app| epoch = Some(app.capture_epoch.clone()));
+    epoch.unwrap_or_else(|| Arc::new(AtomicU64::new(u64::MAX)))
+}
+
+fn ask_computer(hwnd: HWND, text: &str, target_hwnd: &str, from_prompt: bool) {
+    with_app(|app| {
+        if app.chat.is_busy() || app.capturing || APPROVING.get() || CONTROL_APPROVING.get() {
+            with_ui(|ui| {
+                let page = if from_prompt { &ui.prompt } else { &ui.main };
+                post(
+                    page,
+                    &serde_json::json!({"type":"notice","text":"Primus is still busy with the last request."}),
+                );
+            });
+            return;
+        }
+        app.from_prompt = from_prompt;
+        app.failed = false;
+        if from_prompt {
+            let actions = app.chat.handle(r#"{"type":"new"}"#, &mut app.host);
+            perform(app, hwnd, actions);
+            grow_prompt();
+        }
+        let request = serde_json::json!({"type":"computer","text":text,"target":target_hwnd}).to_string();
+        let actions = app.chat.handle(&request, &mut app.host);
+        perform(app, hwnd, actions);
+    });
+    refresh_orb();
+}
+
 fn duration_label(duration: &CaptureDuration) -> String {
     match duration {
         CaptureDuration::AskEveryTime => "this request".into(),
@@ -805,6 +1489,8 @@ fn desktop_state(app: &App) -> serde_json::Value {
         "captureDuration":app.settings.capture_duration.setting_value(),
         "customMinutes":match app.settings.capture_duration { CaptureDuration::CustomMinutes(m)=>m,_=>10 },
         "authorizationRemaining":app.screen_permission.remaining(Instant::now(),SystemTime::now()).unwrap_or_default().as_secs(),
+        "controlActive":app.control_permission.is_active(),
+        "controlTarget":app.control_target_name,
     })
 }
 
@@ -841,6 +1527,23 @@ fn change_desktop(hwnd: HWND, request: &serde_json::Value) {
                     &serde_json::json!({"type":"notice","text":"Temporary screen authorization revoked."}),
                 )
             });
+        }
+        if request["revokeControlAuthorization"].as_bool() == Some(true) {
+            app.capture_epoch.fetch_add(1, Ordering::SeqCst);
+            app.control_permission.revoke();
+            app.control_executing = false;
+            app.control_awaiting = false;
+            app.pending_computer = None;
+            app.pending_plan = None;
+            provider::cancel();
+            if app.chat.is_busy() {
+                let actions = app.chat.handle(r#"{"type":"stop"}"#, &mut app.host);
+                perform(app, hwnd, actions);
+            }
+            emit(
+                app,
+                &serde_json::json!({"type":"notice","text":"Computer-control permission revoked. The current task was stopped."}),
+            );
         }
         if let Some(activation) = request["activation"].as_str() {
             app.settings.open_main = activation == "main";
@@ -879,6 +1582,7 @@ fn show_menu(hwnd: HWND) {
             (OPEN, "Open Primus", true),
             (INSPECT, "Ask about screen", !paused),
             (7, "Revoke screen authorization", true),
+            (8, "Stop computer task and revoke control", true),
             (SETTINGS, "Settings", true),
             (TOGGLE_ORB, if orb { "Hide orb" } else { "Show orb" }, true),
             (
@@ -908,6 +1612,7 @@ fn show_menu(hwnd: HWND) {
             with_ui(|ui| post(&ui.main, &serde_json::json!({"type":"openSettings"})));
         }
         7 => change_desktop(hwnd, &serde_json::json!({"revokeCaptureAuthorization":true})),
+        8 => change_desktop(hwnd, &serde_json::json!({"revokeControlAuthorization":true})),
         TOGGLE_ORB => change_desktop(hwnd, &serde_json::json!({"orb":!orb})),
         PAUSE => {
             with_app(|app| app.paused = !paused);
@@ -930,6 +1635,24 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
     match request["type"].as_str().unwrap_or_default() {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
         "inspect" if !text.is_empty() => return ask(hwnd, text, true, from_prompt),
+        "computer" if !text.is_empty() => {
+            if from_prompt {
+                with_ui(|ui| {
+                    post(
+                        &ui.prompt,
+                        &serde_json::json!({"type":"notice","text":"Open the main chat to choose an app for computer control."}),
+                    );
+                });
+            } else {
+                return ask_computer(hwnd, text, request["target"].as_str().unwrap_or_default(), false);
+            }
+        }
+        "computerTargets" if !from_prompt => with_app(|app| {
+            emit(
+                app,
+                &serde_json::json!({"type":"computerTargets","apps":computer_target_choices()}),
+            );
+        }),
         "openMain" => {
             // Keep the answer: hide the prompt without stopping the reply.
             with_app(|app| app.from_prompt = false);
@@ -966,16 +1689,18 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     with_ui(|ui| is_prompt = ui.prompt.hwnd == h);
     match m {
         WM_CLOSE if is_prompt => dismiss_prompt(owner()),
-        // Closing keeps Primus in the tray; Exit is in the tray menu.
+        // Closing Primus exits the hub so the next launch starts a fresh process.
         WM_CLOSE => {
-            // SAFETY: our own window.
-            let _ = unsafe { ShowWindow(h, SW_HIDE) };
+            // SAFETY: our own main window. WM_DESTROY performs the shared
+            // provider, permission, shortcut, and tray cleanup below.
+            let _ = unsafe { DestroyWindow(h) };
         }
         WM_DESTROY if !is_prompt => {
             provider::cancel();
             with_app(|app| {
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);
                 app.screen_permission.revoke();
+                app.control_permission.revoke();
                 app.shortcut.release(&mut SystemKeys(h));
             });
             floating::remove_tray(h);
@@ -1011,6 +1736,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             refresh_orb();
         }
         WM_INSPECT => approve_inspection(h),
+        WM_COMPUTER => approve_computer_inspection(h),
+        WM_APPROVE_PLAN => approve_computer_plan(h),
         WM_SHOW_MAIN => open_main(),
         WM_HOTKEY if w.0 as i32 == floating::HOTKEY_ID => activate(h),
         floating::WM_ORB => match w.0 {
@@ -1302,6 +2029,12 @@ fn start() -> Result<(), String> {
                 capture_epoch: Arc::new(AtomicU64::new(0)),
                 settings,
                 screen_permission: ScreenPermission::default(),
+                control_permission: ControlPermission::default(),
+                control_awaiting: false,
+                control_target_name: None,
+                pending_computer: None,
+                pending_plan: None,
+                control_executing: false,
                 shortcut,
                 shortcut_error: shortcut_error.clone(),
                 paused: false,

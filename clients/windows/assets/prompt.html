@@ -32,6 +32,7 @@ footer{display:flex;gap:8px;margin-top:auto}
 <div id="answer" aria-live="polite"></div>
 <footer>
   <button id="inspect">Ask about screen</button>
+  <button id="computer">Use computer</button>
   <button id="open">Open Primus</button>
   <button id="cancel">Cancel</button>
 </footer>
@@ -69,6 +70,7 @@ footer{display:flex;gap:8px;margin-top:auto}
     }
   }
   $("inspect").onclick = () => ask("inspect", "What's on my screen?");
+  $("computer").onclick = () => ask("computer", "");
   $("open").onclick = () => post({type: "openMain"});
   $("cancel").onclick = () => post({type: "cancel"});
   document.onkeydown = e => {

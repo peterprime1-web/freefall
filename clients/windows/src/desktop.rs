@@ -241,6 +241,8 @@ pub enum Orb {
     Error,
     Paused,
     Authorized,
+    AwaitingControl,
+    Executing,
 }
 
 /// What is true right now; the orb shows the most important of these.
@@ -254,6 +256,8 @@ pub struct Facts {
     pub failed: bool,
     pub paused: bool,
     pub screen_authorized: bool,
+    pub control_awaiting: bool,
+    pub control_executing: bool,
 }
 
 impl Orb {
@@ -261,6 +265,8 @@ impl Orb {
         match f {
             _ if f.approving => Orb::AwaitingApproval,
             _ if f.capturing => Orb::Capturing,
+            _ if f.control_awaiting => Orb::AwaitingControl,
+            _ if f.control_executing => Orb::Executing,
             _ if f.busy && f.replying => Orb::Responding,
             _ if f.busy => Orb::Processing,
             _ if f.failed => Orb::Error,
@@ -300,6 +306,8 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
     let accent: [f32; 3] = match state {
         Orb::Idle | Orb::Activated | Orb::Processing | Orb::Responding => [128.0, 140.0, 255.0],
         Orb::Authorized => [100.0, 205.0, 160.0],
+        Orb::AwaitingControl => [235.0, 150.0, 90.0],
+        Orb::Executing => [90.0, 190.0, 235.0],
         Orb::AwaitingApproval => [255.0, 190.0, 80.0],
         Orb::Capturing => [80.0, 220.0, 200.0],
         Orb::Error => [255.0, 100.0, 100.0],
@@ -309,6 +317,8 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
     let glow = match state {
         Orb::Idle => 0.20 + 0.20 * wave(4.0),
         Orb::AwaitingApproval => 0.25 + 0.45 * wave(1.6),
+        Orb::AwaitingControl => 0.2 + 0.35 * wave(2.1),
+        Orb::Executing => 0.3 + 0.2 * wave(1.4),
         Orb::Responding => 0.30 + 0.30 * wave(0.9),
         Orb::Paused => 0.05,
         Orb::Authorized => 0.18,
@@ -350,6 +360,11 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
                 // Exclamation mark.
                 Orb::AwaitingApproval | Orb::Error => {
                     f32::from(dx.abs() < 0.06 && ((-0.32..0.08).contains(&dy) || (0.18..0.30).contains(&dy)))
+                }
+                Orb::AwaitingControl => (1.0 - ((d - 0.34) * 16.0).abs()).max(0.0),
+                Orb::Executing => {
+                    let turn = (angle - t * TAU / 1.7).rem_euclid(TAU) / TAU;
+                    if (d - 0.5).abs() < 0.06 { turn * turn } else { 0.0 }
                 }
                 // Pause bars.
                 Orb::Paused => f32::from((dx.abs() - 0.13).abs() < 0.05 && dy.abs() < 0.22),

@@ -32,6 +32,15 @@ pub enum Action {
         key: String,
         turns: Vec<(String, String)>,
     },
+    /// Inspect the previously foregrounded app, ask Gemini for a typed plan,
+    /// then wait for separate native control authorization before acting.
+    PlanComputer {
+        generation: u64,
+        model: String,
+        key: String,
+        instruction: String,
+        target_hwnd: isize,
+    },
     /// Stop the running provider request.
     Cancel,
 }
@@ -86,6 +95,13 @@ impl Chat {
             "ready" => {}
             "send" => return self.send(field("text").trim(), host),
             "inspect" => return self.inspect(field("text").trim(), host),
+            "computer" => {
+                return self.computer(
+                    field("text").trim(),
+                    field("target").parse::<isize>().unwrap_or_default(),
+                    host,
+                );
+            }
             "inspectDenied" => {
                 return vec![notice(
                     "Screen inspection was cancelled. No screenshot was captured or sent.",
@@ -186,9 +202,10 @@ impl Chat {
     }
 
     fn inspect(&mut self, text: &str, host: &mut dyn Host) -> Vec<Action> {
-        if self.busy || text.is_empty() {
+        if self.busy {
             return vec![];
         }
+        let text = if text.is_empty() { "What's on my screen?" } else { text };
         let Some(key) = host.api_key() else {
             return vec![Action::Emit(json!({"type":"needKey"}))];
         };
@@ -214,6 +231,45 @@ impl Chat {
                 model: self.model.clone(),
                 key,
                 turns: self.turns.clone(),
+            },
+        ]
+    }
+
+    fn computer(&mut self, text: &str, target_hwnd: isize, host: &mut dyn Host) -> Vec<Action> {
+        if self.busy || text.is_empty() {
+            return vec![];
+        }
+        if target_hwnd <= 0 {
+            return vec![notice("Choose an open app to control first.")];
+        }
+        let Some(key) = host.api_key() else {
+            return vec![Action::Emit(json!({"type":"needKey"}))];
+        };
+        if self.active.is_none() {
+            self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
+        }
+        if let (Some(db), Some(id)) = (&self.store, &self.active)
+            && db.save_message(id, "user", text).is_err()
+        {
+            return vec![notice(
+                "Could not save the computer task to local history; it was not started.",
+            )];
+        }
+        self.turns.push(("user".into(), text.into()));
+        self.busy = true;
+        self.partial.clear();
+        vec![
+            Action::Emit(json!({"type":"accepted"})),
+            notice(
+                "Computer task queued for the selected app. Primus will inspect its accessible controls, then ask before any interaction.",
+            ),
+            self.state(host),
+            Action::PlanComputer {
+                generation: self.generation,
+                model: self.model.clone(),
+                key,
+                instruction: text.into(),
+                target_hwnd,
             },
         ]
     }
@@ -402,5 +458,37 @@ mod tests {
             matches!(out.last(),Some(Action::InspectScreen{generation:0,turns,..}) if turns.last().is_some_and(|t|t.1.contains("screen")))
         );
         assert_eq!(stored(&c), ["What is on my screen?"]);
+    }
+
+    #[test]
+    fn empty_screen_instruction_uses_the_existing_default() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(r#"{"type":"inspect","text":"   "}"#, &mut h);
+        assert!(
+            matches!(out.last(),Some(Action::InspectScreen{turns,..}) if turns.last().is_some_and(|t|t.1=="What's on my screen?"))
+        );
+        assert_eq!(stored(&c), ["What's on my screen?"]);
+    }
+
+    #[test]
+    fn computer_request_saves_instruction_and_emits_a_separate_plan_action() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(
+            r#"{"type":"computer","text":"Click the search field","target":"1234"}"#,
+            &mut h,
+        );
+        assert!(
+            matches!(out.last(), Some(Action::PlanComputer { instruction, target_hwnd:1234, .. }) if instruction == "Click the search field")
+        );
+        assert_eq!(stored(&c), ["Click the search field"]);
+    }
+
+    #[test]
+    fn computer_request_requires_an_explicit_target_window() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(r#"{"type":"computer","text":"Click the search field"}"#, &mut h);
+        assert!(matches!(out.first(), Some(Action::Emit(v)) if v["text"] == "Choose an open app to control first."));
+        assert!(c.active.is_none());
+        assert!(c.turns.is_empty());
     }
 }

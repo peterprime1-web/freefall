@@ -23,6 +23,7 @@
 pub mod background;
 pub mod brain;
 pub mod chat;
+pub mod computer;
 pub mod conversation;
 pub mod desktop;
 pub mod frame;
