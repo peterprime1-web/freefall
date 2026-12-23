@@ -369,7 +369,7 @@ fn start() -> Result<(), String> {
             WINDOW_EX_STYLE(0),
             class,
             w!("Primus"),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1120,
@@ -401,6 +401,13 @@ fn start() -> Result<(), String> {
         });
         view.NavigateToString(&HSTRING::from(PAGE)).map_err(fail)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
+        // The view was created while the window was hidden, and may stay
+        // undrawn until its visibility and bounds are set again.
+        let _ = controller.SetIsVisible(false);
+        let _ = controller.SetIsVisible(true);
+        resize(hwnd, &controller);
+        let _ = controller.NotifyParentWindowPositionChanged();
+        log("window shown, view redrawn");
         let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
