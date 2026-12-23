@@ -750,56 +750,40 @@ fn duration_label(duration: &CaptureDuration) -> String {
 }
 
 fn screen_approval_dialog(parent: HWND) -> Option<CaptureDuration> {
-    use windows::Win32::UI::Controls::*;
     let custom = load_settings().capture_duration;
     let custom_text = match custom {
         CaptureDuration::CustomMinutes(m) => format!("Use preferred duration ({m} minutes)"),
         _ => "Use preferred duration from Settings".into(),
     };
-    let labels = [
-        "Allow this request only",
-        "Allow explicit requests for 5 minutes",
-        "Allow explicit requests for 10 minutes",
-        "Allow explicit requests for 15 minutes",
-        "Allow explicit requests for 30 minutes",
-        "Allow explicit requests for 1 hour",
-        custom_text.as_str(),
-    ];
-    let strings: Vec<HSTRING> = labels.iter().map(|s| HSTRING::from(*s)).collect();
-    let buttons: Vec<TASKDIALOG_BUTTON> = strings
-        .iter()
-        .enumerate()
-        .map(|(i, s)| TASKDIALOG_BUTTON {
-            nButtonID: (i + 1) as i32,
-            pszButtonText: PCWSTR(s.as_ptr()),
-        })
-        .collect();
-    let title = HSTRING::from("Approve screen inspection");
-    let instruction = HSTRING::from(
-        "Primus will capture the primary display and send it to Gemini for this answer. The image is not saved.",
-    );
-    let content = HSTRING::from(
-        "A temporary choice allows later screen captures only after you explicitly ask Primus to inspect your screen. It does not enable monitoring.",
-    );
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: parent,
-        dwFlags: TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        pszMainInstruction: PCWSTR(instruction.as_ptr()),
-        pszContent: PCWSTR(content.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: 1,
-        ..Default::default()
+    let disclosure = unsafe {
+        MessageBoxW(
+            Some(parent),
+            w!(
+                "Primus will capture the primary display and send it to Gemini for this answer. The image is not saved. Choose OK to select how long explicit screen-inspection requests may proceed without another prompt. This never enables monitoring."
+            ),
+            w!("Approve screen inspection"),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
     };
-    let mut selected = 0;
-    // SAFETY: strings and button storage live through the modal call; optional outputs are valid.
-    if unsafe { TaskDialogIndirect(&config, Some(&mut selected), None, None) }.is_err() {
+    if disclosure != IDOK {
         return None;
     }
-    match selected {
+
+    // Use the existing user32 popup menu rather than TaskDialogIndirect, which
+    // requires the Common Controls v6 activation manifest. The user approves
+    // by choosing an item; closing the menu cancels without capture.
+    match floating::menu(
+        parent,
+        &[
+            (1, "Allow this request only", true),
+            (2, "Allow explicit requests for 5 minutes", true),
+            (3, "Allow explicit requests for 10 minutes", true),
+            (4, "Allow explicit requests for 15 minutes", true),
+            (5, "Allow explicit requests for 30 minutes", true),
+            (6, "Allow explicit requests for 1 hour", true),
+            (7, &custom_text, true),
+        ],
+    ) {
         1 => Some(CaptureDuration::AskEveryTime),
         2 => Some(CaptureDuration::Minutes(5)),
         3 => Some(CaptureDuration::Minutes(10)),
