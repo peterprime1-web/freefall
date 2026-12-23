@@ -90,6 +90,20 @@ fn local_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Primus"))
 }
 
+/// Startup trail in `%LOCALAPPDATA%\Primus\startup.log`. Never holds chat
+/// text or the key.
+fn log(line: &str) {
+    if let Some(dir) = local_dir()
+        && fs::create_dir_all(&dir).is_ok()
+        && let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("startup.log"))
+    {
+        let _ = std::io::Write::write_fmt(&mut file, format_args!("{line}\n"));
+    }
+}
+
 fn load_model() -> String {
     settings_path()
         .and_then(|p| fs::read_to_string(p).ok())
@@ -248,16 +262,48 @@ fn create_webview(hwnd: HWND) -> webview2_com::Result<(ICoreWebView2Controller, 
         settings.SetAreDevToolsEnabled(false)?;
         settings.SetIsStatusBarEnabled(false)?;
 
-        // The window shows the bundled page only: the first navigation is ours
-        // (NavigateToString), every later one is refused. The address is not
-        // checked, because guessing it wrong leaves a blank window.
+        // The window shows the bundled page only. Web and file addresses are
+        // refused; whatever address the runtime gives our own page passes.
         let mut token = 0;
-        let mut loaded = false;
         view.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+            &NavigationStartingEventHandler::create(Box::new(|_, args| {
                 if let Some(args) = args {
-                    args.SetCancel(loaded)?;
-                    loaded = true;
+                    let mut uri = PWSTR::null();
+                    args.Uri(&mut uri)?;
+                    let address = uri.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(uri.0.cast()));
+                    let outside = ["http:", "https:", "file:"].iter().any(|p| address.starts_with(p));
+                    let start: String = address.chars().take(40).collect();
+                    log(&format!("navigation starting: {start} refused={outside}"));
+                    args.SetCancel(outside)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        view.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut ok = Default::default();
+                    args.IsSuccess(&mut ok)?;
+                    let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                    args.WebErrorStatus(&mut status)?;
+                    log(&format!(
+                        "navigation completed: ok={} status={}",
+                        ok.as_bool(),
+                        status.0
+                    ));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        view.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    args.ProcessFailedKind(&mut kind)?;
+                    log(&format!("WebView2 process failed: kind={}", kind.0));
                 }
                 Ok(())
             })),
@@ -289,6 +335,9 @@ fn listen(hwnd: HWND, view: &ICoreWebView2) -> windows::core::Result<()> {
                 args.TryGetWebMessageAsString(&mut raw)?;
                 let message = raw.to_string().unwrap_or_default();
                 CoTaskMemFree(Some(raw.0.cast()));
+                if message.contains("\"ready\"") {
+                    log("page script is running");
+                }
                 with_app(|app| {
                     let actions = app.chat.handle(&message, &mut app.host);
                     perform(app, HWND(window as *mut _), actions);
@@ -336,6 +385,9 @@ fn start() -> Result<(), String> {
         })?;
         listen(hwnd, &view).map_err(fail)?;
         resize(hwnd, &controller);
+        let mut bounds = RECT::default();
+        let _ = GetClientRect(hwnd, &mut bounds);
+        log(&format!("webview created, window {}x{}", bounds.right, bounds.bottom));
         let (tx, rx) = mpsc::channel();
         APP.with(|cell| {
             *cell.borrow_mut() = Some(App {
