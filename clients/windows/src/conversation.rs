@@ -29,6 +29,12 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+fn tick(db: &Connection) -> rusqlite::Result<i64> {
+    let latest: i64 = db.query_row("SELECT COALESCE(MAX(updated_at),0) FROM conversations", [], |r| {
+        r.get(0)
+    })?;
+    Ok(now().max(latest.saturating_add(1)))
+}
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
@@ -50,7 +56,7 @@ impl Store {
         Ok(Self { db })
     }
     pub fn create(&self) -> rusqlite::Result<Conversation> {
-        let t = now();
+        let t = tick(&self.db)?;
         let id = format!("{t}-{}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let title = "New conversation".to_string();
         self.db
@@ -67,7 +73,7 @@ impl Store {
             return Err(rusqlite::Error::InvalidParameterName(role.into()));
         }
         let tx = self.db.unchecked_transaction()?;
-        let t = now();
+        let t = tick(&tx)?;
         tx.execute(
             "INSERT INTO messages(conversation_id,role,content,created_at) VALUES(?1,?2,?3,?4)",
             params![id, role, content, t],
@@ -116,9 +122,10 @@ impl Store {
         .collect()
     }
     pub fn rename(&self, id: &str, title: &str) -> rusqlite::Result<()> {
+        let t = tick(&self.db)?;
         self.db.execute(
             "UPDATE conversations SET title=?2,updated_at=?3 WHERE id=?1",
-            params![id, title.trim(), now()],
+            params![id, title.trim(), t],
         )?;
         Ok(())
     }
@@ -188,8 +195,8 @@ mod tests {
         let b = d.create().unwrap();
         d.save_message(&a.id, "user", "saved before provider request").unwrap();
         let list = d.list().unwrap();
-        assert_eq!(list[0].id, b.id);
-        assert_eq!(list[1].id, a.id);
+        assert_eq!(list[0].id, a.id);
+        assert_eq!(list[1].id, b.id);
         let history = d.messages(&a.id).unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].role, "user");

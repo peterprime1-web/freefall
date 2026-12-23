@@ -23,6 +23,16 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Ephemeral image input passed to a provider. The caller owns the bytes and
+/// this type has no persistence or logging behavior.
+#[derive(Clone, Debug)]
+pub struct ImageInput {
+    pub mime_type: &'static str,
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug)]
 pub enum Event {
     Delta(String),
@@ -39,6 +49,21 @@ pub trait ChatProvider {
         messages: &[ChatMessage],
         emit: &mut dyn FnMut(Event),
     ) -> Result<(), String>;
+
+    fn stream_with_images(
+        &self,
+        model: &str,
+        api_key: &str,
+        messages: &[ChatMessage],
+        images: &[ImageInput],
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<(), String> {
+        if images.is_empty() {
+            self.stream(model, api_key, messages, emit)
+        } else {
+            Err("This provider does not support image input.".into())
+        }
+    }
 }
 
 pub struct GeminiProvider;
@@ -49,6 +74,30 @@ impl ChatProvider for GeminiProvider {
         model: &str,
         api_key: &str,
         messages: &[ChatMessage],
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<(), String> {
+        self.stream_request(model, api_key, messages, &[], emit)
+    }
+
+    fn stream_with_images(
+        &self,
+        model: &str,
+        api_key: &str,
+        messages: &[ChatMessage],
+        images: &[ImageInput],
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<(), String> {
+        self.stream_request(model, api_key, messages, images, emit)
+    }
+}
+
+impl GeminiProvider {
+    fn stream_request(
+        &self,
+        model: &str,
+        api_key: &str,
+        messages: &[ChatMessage],
+        images: &[ImageInput],
         emit: &mut dyn FnMut(Event),
     ) -> Result<(), String> {
         let exe = std::env::current_exe().ok();
@@ -100,7 +149,8 @@ impl ChatProvider for GeminiProvider {
             .iter()
             .map(|m| serde_json::json!({"role":m.role,"content":m.content}))
             .collect();
-        let request = serde_json::json!({"model":model,"api_key":api_key,"messages":turns});
+        let image_inputs:Vec<_>=images.iter().map(|image|serde_json::json!({"mime_type":image.mime_type,"width":image.width,"height":image.height,"data":base64(&image.jpeg)})).collect();
+        let request = serde_json::json!({"model":model,"api_key":api_key,"messages":turns,"images":image_inputs});
         let input = serde_json::to_vec(&request).map_err(|_| "Could not encode conversation.".to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
@@ -142,5 +192,39 @@ impl ChatProvider for GeminiProvider {
             .into());
         }
         Ok(())
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = *chunk.get(1).unwrap_or(&0);
+        let c = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(a >> 2) as usize] as char);
+        out.push(TABLE[(((a & 3) << 4) | (b >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b & 15) << 2) | (c >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn base64_image_wire_encoding_is_standard() {
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
     }
 }

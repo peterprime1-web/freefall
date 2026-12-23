@@ -3,13 +3,20 @@
 //! `crate::chat` decides, and the Gemini provider bridge generates.
 use crate::chat::{Action, Chat, Host, valid_model};
 use crate::conversation::Store;
+use crate::provider::ImageInput;
 use crate::provider::{self, ChatMessage, ChatProvider, Event};
+use freefall_client_core::backend::Capture;
+use freefall_client_core::privacy::CapturePlan;
 use std::{
     cell::RefCell,
     fs,
     path::PathBuf,
     result::Result,
     sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -31,9 +38,21 @@ use windows::{
 const PAGE: &str = include_str!("../assets/chat.html");
 const WM_PROVIDER: u32 = WM_APP + 1;
 
+fn capture_token_current(epoch: &AtomicU64, token: u64) -> bool {
+    epoch.load(Ordering::SeqCst) == token
+}
+
 enum Reply {
     Delta(u64, String),
     Finished(u64, Option<String>),
+    Captured {
+        generation: u64,
+        token: u64,
+        model: String,
+        key: String,
+        turns: Vec<(String, String)>,
+        result: Result<ImageInput, String>,
+    },
 }
 
 struct App {
@@ -43,6 +62,7 @@ struct App {
     view: ICoreWebView2,
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
+    capture_epoch: Arc<AtomicU64>,
 }
 
 // Everything runs on the UI thread; provider threads only use the channel.
@@ -120,7 +140,28 @@ fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
                 // SAFETY: the view lives on this thread; json outlives the call.
                 let _ = unsafe { app.view.PostWebMessageAsJson(&json) };
             }
-            Action::Cancel => provider::cancel(),
+            Action::Cancel => {
+                provider::cancel();
+                app.capture_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            Action::InspectScreen {
+                generation,
+                model,
+                key,
+                turns,
+            } => {
+                let token = app.capture_epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+                capture_screen(
+                    app.tx.clone(),
+                    app.capture_epoch.clone(),
+                    hwnd,
+                    generation,
+                    token,
+                    model,
+                    key,
+                    turns,
+                );
+            }
             Action::Generate {
                 generation,
                 model,
@@ -132,6 +173,19 @@ fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
 }
 
 fn generate(tx: Sender<Reply>, hwnd: HWND, generation: u64, model: String, key: String, turns: Vec<(String, String)>) {
+    generate_request(tx, hwnd, generation, model, key, turns, None, None)
+}
+
+fn generate_request(
+    tx: Sender<Reply>,
+    hwnd: HWND,
+    generation: u64,
+    model: String,
+    key: String,
+    turns: Vec<(String, String)>,
+    image: Option<ImageInput>,
+    capture: Option<(Arc<AtomicU64>, u64)>,
+) {
     let window = hwnd.0 as usize;
     let wake = move || {
         // SAFETY: posting to a closed window only fails.
@@ -144,14 +198,25 @@ fn generate(tx: Sender<Reply>, hwnd: HWND, generation: u64, model: String, key: 
     let worker_tx = tx.clone();
     let launched = thread::Builder::new().name("primus-gemini".into()).spawn(move || {
         let mut outcome = None;
-        let result = provider::GeminiProvider.stream(&model, &key, &messages, &mut |e| match e {
+        let mut on_event = |e| match e {
             Event::Delta(d) => {
+                if capture
+                    .as_ref()
+                    .is_some_and(|(epoch, token)| !capture_token_current(epoch, *token))
+                {
+                    return;
+                }
                 let _ = worker_tx.send(Reply::Delta(generation, d));
                 wake();
             }
             Event::Complete => outcome = Some(None),
             Event::Error(e) => outcome = Some(Some(e)),
-        });
+        };
+        let result = if let Some(image) = image {
+            provider::GeminiProvider.stream_with_images(&model, &key, &messages, &[image], &mut on_event)
+        } else {
+            provider::GeminiProvider.stream(&model, &key, &messages, &mut on_event)
+        };
         let error = match result {
             Err(e) => Some(e),
             Ok(()) => outcome.unwrap_or_else(|| Some("Gemini connection ended before completion.".into())),
@@ -165,6 +230,84 @@ fn generate(tx: Sender<Reply>, hwnd: HWND, generation: u64, model: String, key: 
             Some("Could not start the worker thread.".into()),
         ));
         wake();
+    }
+}
+
+fn capture_screen(
+    tx: Sender<Reply>,
+    epoch: Arc<AtomicU64>,
+    hwnd: HWND,
+    generation: u64,
+    token: u64,
+    model: String,
+    key: String,
+    turns: Vec<(String, String)>,
+) {
+    let window = hwnd.0 as usize;
+    let wake = move || {
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_PROVIDER, WPARAM(0), LPARAM(0)) };
+    };
+    let worker_tx = tx.clone();
+    let launched = thread::Builder::new()
+        .name("primus-screen-capture".into())
+        .spawn(move || {
+            if !capture_token_current(&epoch, token) {
+                return;
+            }
+            let result = (|| {
+                crate::win::init()?;
+                let mut capture = crate::win::capture::WinCapture::new(None)?;
+                let bounds = capture
+                    .display_bounds(1)
+                    .ok_or("capture: primary display unavailable")?;
+                let frame = capture.grab(
+                    1,
+                    &CapturePlan {
+                        region: bounds,
+                        keep: None,
+                        windows: None,
+                    },
+                )?;
+                if frame.jpeg.is_empty() {
+                    return Err("capture: no image data".into());
+                }
+                Ok(ImageInput {
+                    mime_type: "image/jpeg",
+                    jpeg: frame.jpeg,
+                    width: frame.width,
+                    height: frame.height,
+                })
+            })();
+            if capture_token_current(&epoch, token) {
+                let _ = worker_tx.send(Reply::Captured {
+                    generation,
+                    token,
+                    model,
+                    key,
+                    turns,
+                    result,
+                });
+                wake();
+            }
+        });
+    if launched.is_err() {
+        let _ = tx.send(Reply::Finished(
+            generation,
+            Some("Could not start the screen capture worker.".into()),
+        ));
+        wake();
+    }
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+    #[test]
+    fn cancelled_capture_token_cannot_reach_provider() {
+        let epoch = AtomicU64::new(9);
+        assert!(capture_token_current(&epoch, 9));
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(!capture_token_current(&epoch, 9));
     }
 }
 
@@ -182,6 +325,9 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_DESTROY => {
             provider::cancel();
+            with_app(|app| {
+                app.capture_epoch.fetch_add(1, Ordering::SeqCst);
+            });
             unsafe { PostQuitMessage(0) };
         }
         WM_SIZE => with_app(|app| resize(h, &app.controller)),
@@ -208,6 +354,38 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let actions = match reply {
                     Reply::Delta(g, text) => app.chat.delta(g, &text),
                     Reply::Finished(g, error) => app.chat.finished(g, error, &app.host),
+                    Reply::Captured {
+                        generation,
+                        token,
+                        model,
+                        key,
+                        turns,
+                        result,
+                    } => {
+                        if token != app.capture_epoch.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        match result {
+                            Ok(image) => {
+                                generate_request(
+                                    app.tx.clone(),
+                                    h,
+                                    generation,
+                                    model,
+                                    key,
+                                    turns,
+                                    Some(image),
+                                    Some((app.capture_epoch.clone(), token)),
+                                );
+                                continue;
+                            }
+                            Err(error) => app.chat.finished(
+                                generation,
+                                Some(format!("Screen capture failed: {error}")),
+                                &app.host,
+                            ),
+                        }
+                    }
                 };
                 perform(app, h, actions);
             }
@@ -338,7 +516,18 @@ fn listen(hwnd: HWND, view: &ICoreWebView2) -> windows::core::Result<()> {
                 if message.contains("\"ready\"") {
                     log("page script is running");
                 }
+                let is_inspection=serde_json::from_str::<serde_json::Value>(&message).ok().is_some_and(|v|v["type"]=="inspect");
                 with_app(|app| {
+                    if is_inspection {
+                        // This native confirmation is the permission boundary. No capture worker
+                        // exists until the user approves this exact transmission.
+                        let approved=MessageBoxW(Some(HWND(window as *mut _)),w!("Primus will capture the full primary display and send that screenshot to Gemini for this answer. The image is not saved. Continue?"),w!("Approve screen inspection"),MB_YESNO|MB_ICONWARNING)==IDYES;
+                        if !approved {
+                            let denied=HSTRING::from(serde_json::json!({"type":"permissionDenied"}).to_string());
+                            let _=app.view.PostWebMessageAsJson(&denied);
+                            return;
+                        }
+                    }
                     let actions = app.chat.handle(&message, &mut app.host);
                     perform(app, HWND(window as *mut _), actions);
                 });
@@ -397,6 +586,7 @@ fn start() -> Result<(), String> {
                 view: view.clone(),
                 tx,
                 rx,
+                capture_epoch: Arc::new(AtomicU64::new(0)),
             })
         });
         view.NavigateToString(&HSTRING::from(PAGE)).map_err(fail)?;

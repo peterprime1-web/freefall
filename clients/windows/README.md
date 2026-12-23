@@ -13,11 +13,32 @@ provider through a private JSON-lines bridge, preserving streamed text and
 conversation context. Settings stores the Gemini API key in Windows Credential
 Manager and stores only the selected model in `%APPDATA%\Primus\settings.ini`.
 The key is masked while entered and is passed to the provider process through
-stdin. Default model: `gemini-2.5-flash`. New Chat clears conversation context;
-Stop Generation terminates the provider process. A missing key or provider
-error is shown in the status line and response transcript. The UI does not
-generate mock answers. Local models and computer automation are not connected
-to this shell.
+stdin. Default model: `gemini-2.5-flash`. Conversations are stored in SQLite
+under `%LOCALAPPDATA%\Primus`. New Chat starts a separate conversation; Stop
+Generation terminates the provider process. A missing key or provider error is
+shown in the conversation. The UI does not generate mock answers.
+
+**Screen inspection.** Ask about the screen in a message or choose **Ask about
+screen**. Primus displays a native Windows approval prompt that states the
+primary display will be captured and sent to Gemini. Until **Yes** is chosen,
+no capture worker starts. The approved one-shot capture reuses
+`win::capture::WinCapture`, the existing Windows.Graphics.Capture and WIC JPEG
+path. The image is held in memory, sent through the private bridge to the
+existing Gemini provider as multimodal input, and is not written to disk or
+logged. Choosing **No** captures and sends nothing. Stop or switching chats
+cancels the in-flight generation and invalidates pending capture results.
+
+**Computer-use integration points for a later phase.** Primus already has the
+native UI Automation implementation in `win::ax::WinAx` and the existing
+input path in `win::input::WinInput`, with decisions and safeguards in
+`uia.rs`, `keys.rs`, `hooks.rs`, `winlist.rs`, and `freefall-client-core`'s
+`privacy`, `plan`, and `session` modules. Future chat-triggered actions should
+go through those existing planning and execution paths, preserve target
+process binding and password-field filtering, and keep the UIA tree scoped to
+the approved app. Each action session needs an explicit user grant describing
+the target app and permitted operations, clear disclosure before sharing its
+tree or screenshot, and the existing interrupt/takeover handling. A chat
+request alone must never grant click, typing, or background input permission.
 
 To configure Gemini, launch Primus, open **Settings**, enter a model name and
 paste a Gemini API key, then choose **Save settings**. Leave the key field

@@ -7,6 +7,8 @@ Actual Gemini requests and SSE parsing reuse providers.gemini.GeminiProvider.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import re
 import sys
@@ -16,10 +18,11 @@ from typing import Any
 import httpx
 
 from .config import DEFAULT_BASE_URLS
-from .providers.base import Message, ProviderError
+from .providers.base import Frame, Message, ProviderError
 from .providers.gemini import GeminiProvider
 
-MAX_INPUT = 4 * 1024 * 1024
+MAX_INPUT = 16 * 1024 * 1024
+MAX_IMAGE = 8 * 1024 * 1024
 MODEL_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 
 
@@ -27,7 +30,7 @@ class ChatRequestError(ValueError):
     pass
 
 
-def parse_request(raw: bytes) -> tuple[str, str, list[Message]]:
+def parse_request(raw: bytes) -> tuple[str, str, list[Message], list[Frame]]:
     if len(raw) > MAX_INPUT:
         raise ChatRequestError("conversation is too large")
     try:
@@ -53,7 +56,27 @@ def parse_request(raw: bytes) -> tuple[str, str, list[Message]]:
         if not isinstance(text, str) or not text:
             raise ChatRequestError("conversation contains an empty message")
         messages.append(Message("assistant" if turn["role"] == "assistant" else "user", text))
-    return model, key.strip(), messages
+    images: list[Frame] = []
+    raw_images = obj.get("images", [])
+    if not isinstance(raw_images, list) or len(raw_images) > 1:
+        raise ChatRequestError("chat request contains an invalid image list")
+    for image in raw_images:
+        if not isinstance(image, dict) or image.get("mime_type") != "image/jpeg":
+            raise ChatRequestError("screen inspection image must be a JPEG")
+        data = image.get("data")
+        width, height = image.get("width"), image.get("height")
+        if not isinstance(data, str) or len(data) > ((MAX_IMAGE + 2) // 3) * 4:
+            raise ChatRequestError("screen inspection image is too large")
+        if not isinstance(width, int) or not isinstance(height, int) or not (1 <= width <= 8192 and 1 <= height <= 8192):
+            raise ChatRequestError("screen inspection image dimensions are invalid")
+        try:
+            jpeg = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            raise ChatRequestError("screen inspection image is malformed") from None
+        if not jpeg or len(jpeg) > MAX_IMAGE:
+            raise ChatRequestError("screen inspection image is too large")
+        images.append(Frame(jpeg=jpeg, width=width, height=height, t=0.0, label="Primus screen inspection"))
+    return model, key.strip(), messages, images
 
 
 async def response_events(
@@ -61,7 +84,7 @@ async def response_events(
     provider_factory: Callable[[str, str], Any] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     try:
-        model, key, messages = parse_request(raw)
+        model, key, messages, images = parse_request(raw)
     except ChatRequestError as exc:
         yield {"type": "error", "message": str(exc), "status": None}
         return
@@ -76,7 +99,7 @@ async def response_events(
         )
         provider = make(model, key)
         produced = False
-        async for delta in provider.stream(messages, max_tokens=2048):
+        async for delta in provider.stream(messages, images=images, max_tokens=2048):
             if not isinstance(delta, str):
                 continue
             if delta:

@@ -25,6 +25,13 @@ pub enum Action {
         /// `(role, content)`, oldest first.
         turns: Vec<(String, String)>,
     },
+    /// Capture only after the native host has approved the screen prompt.
+    InspectScreen {
+        generation: u64,
+        model: String,
+        key: String,
+        turns: Vec<(String, String)>,
+    },
     /// Stop the running provider request.
     Cancel,
 }
@@ -78,6 +85,12 @@ impl Chat {
         match req["type"].as_str().unwrap_or_default() {
             "ready" => {}
             "send" => return self.send(field("text").trim(), host),
+            "inspect" => return self.inspect(field("text").trim(), host),
+            "inspectDenied" => {
+                return vec![notice(
+                    "Screen inspection was cancelled. No screenshot was captured or sent.",
+                )];
+            }
             "stop" => self.stop(&mut out),
             "new" => {
                 self.stop(&mut out);
@@ -164,6 +177,39 @@ impl Chat {
             Action::Emit(json!({"type":"accepted"})),
             self.state(host),
             Action::Generate {
+                generation: self.generation,
+                model: self.model.clone(),
+                key,
+                turns: self.turns.clone(),
+            },
+        ]
+    }
+
+    fn inspect(&mut self, text: &str, host: &mut dyn Host) -> Vec<Action> {
+        if self.busy || text.is_empty() {
+            return vec![];
+        }
+        let Some(key) = host.api_key() else {
+            return vec![Action::Emit(json!({"type":"needKey"}))];
+        };
+        if self.active.is_none() {
+            self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
+        }
+        if let (Some(db), Some(id)) = (&self.store, &self.active)
+            && db.save_message(id, "user", text).is_err()
+        {
+            return vec![notice(
+                "Could not save the message to local history; screen was not captured.",
+            )];
+        }
+        self.turns.push(("user".into(), text.into()));
+        self.busy = true;
+        self.partial.clear();
+        vec![
+            Action::Emit(json!({"type":"accepted"})),
+            notice("Screen capture approved. Primus will capture the screen and send it to Gemini for analysis."),
+            self.state(host),
+            Action::InspectScreen {
                 generation: self.generation,
                 model: self.model.clone(),
                 key,
@@ -328,5 +374,24 @@ mod tests {
         assert!(c.store.as_ref().unwrap().list().unwrap().is_empty());
         assert!(c.handle("not json", &mut h).is_empty());
         assert!(c.handle(r#"{"type":"other"}"#, &mut h).is_empty());
+    }
+
+    #[test]
+    fn denied_inspection_never_saves_or_generates() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(r#"{"type":"inspectDenied"}"#, &mut h);
+        assert!(matches!(&out[0],Action::Emit(v) if v["type"]=="notice"));
+        assert!(c.store.as_ref().unwrap().list().unwrap().is_empty());
+        assert!(!c.busy);
+    }
+
+    #[test]
+    fn approved_inspection_is_a_separate_capture_then_inference_action() {
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(r#"{"type":"inspect","text":"What is on my screen?"}"#, &mut h);
+        assert!(
+            matches!(out.last(),Some(Action::InspectScreen{generation:0,turns,..}) if turns.last().is_some_and(|t|t.1.contains("screen")))
+        );
+        assert_eq!(stored(&c), ["What is on my screen?"]);
     }
 }
