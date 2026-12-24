@@ -190,6 +190,53 @@ pub fn consequential_step(step: &Step, elements: &[AxElement]) -> bool {
     matches!(&step.action, StepAction::Key(Key::Enter)) || element(step.element, elements).is_ok_and(consequential)
 }
 
+/// Finds the open window a request is about, from app names and window titles
+/// alone, so no app is inspected just to search it. `apps` is
+/// (window, title, executable). Only a single best match is returned.
+pub fn pick_target(instruction: &str, apps: &[(isize, String, String)]) -> Result<isize, String> {
+    const COMMON: &[&str] = &[
+        "the", "and", "for", "with", "this", "that", "app", "application", "window", "open", "click", "press", "type",
+        "into", "scroll", "down", "new", "tab", "file", "button", "please", "can", "you", "search", "my", "exe",
+    ];
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3 && !COMMON.contains(w))
+            .map(String::from)
+            .collect()
+    };
+    let asked = words(instruction);
+    let said = |w: &str| asked.iter().any(|a| a == w);
+    let scored: Vec<(usize, isize, &str)> = apps
+        .iter()
+        .map(|(window, title, exe)| {
+            let exe_name = exe.to_lowercase();
+            let stem = exe_name.strip_suffix(".exe").unwrap_or(&exe_name);
+            let spoken: &[&str] = match stem {
+                "msedge" => &["edge", "browser"],
+                "chrome" | "firefox" | "brave" => &["browser"],
+                "winword" => &["word"],
+                "powerpnt" => &["powerpoint"],
+                "code" => &["vscode", "code"],
+                _ => &[],
+            };
+            let named = said(stem) || spoken.iter().any(|s| said(s));
+            let in_title = words(title).into_iter().filter(|w| said(w)).count();
+            (usize::from(named) * 100 + in_title, *window, title.as_str())
+        })
+        .collect();
+    let best = scored.iter().map(|s| s.0).max().unwrap_or(0);
+    let top: Vec<_> = scored.iter().filter(|s| best > 0 && s.0 == best).collect();
+    match top.as_slice() {
+        [one] => Ok(one.1),
+        [] => Err("I couldn't tell which open app you mean. Name it in your request, or pick it from the list.".into()),
+        many => Err(format!(
+            "More than one window matches: {}. Add part of the title, or pick one from the list.",
+            many.iter().map(|m| m.2).collect::<Vec<_>>().join("; ")
+        )),
+    }
+}
+
 /// Rebind a planned element against a fresh UIA read. Duplicate matches are
 /// rejected even if one happens to have a convenient table number.
 pub fn find_revalidated_element(original: &AxElement, current: &[AxElement]) -> Result<AxElement, String> {
@@ -286,6 +333,19 @@ mod tests {
         let elements = [el(1, "button", "Submit form"), el(2, "field", "Search")];
         let plan=parse_plan(r#"{"summary":"Submit","steps":[{"element":1,"action":"press","reason":"Submit"},{"element":2,"action":"key","key":"enter","reason":"Submit"}]}"#,&elements).unwrap();
         assert!(plan.steps.iter().all(|s| consequential_step(s, &elements)));
+    }
+    #[test]
+    fn the_target_app_is_found_from_the_request_or_asked_about() {
+        let app = |w, t: &str, e: &str| (w, t.to_string(), e.to_string());
+        let apps = [
+            app(1, "Untitled - Notepad", "notepad.exe"),
+            app(2, "Inbox - Google Chrome", "chrome.exe"),
+            app(3, "News - Google Chrome", "chrome.exe"),
+        ];
+        assert_eq!(pick_target("type hello in Notepad", &apps), Ok(1));
+        assert_eq!(pick_target("open the inbox in chrome", &apps), Ok(2));
+        assert!(pick_target("scroll down in chrome", &apps).is_err());
+        assert!(pick_target("click the button", &apps).is_err());
     }
     #[test]
     fn control_grants_are_target_scoped_and_revocable() {

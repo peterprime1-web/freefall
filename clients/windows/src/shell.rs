@@ -600,6 +600,19 @@ fn computer_target_choices() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The open window the request names; see [`computer::pick_target`].
+fn find_computer_target(instruction: &str) -> Result<isize, String> {
+    let apps: Vec<_> = computer_target_choices()
+        .iter()
+        .filter_map(|app| {
+            let window = app["target"].as_str()?.parse().ok()?;
+            let (title, exe) = app["label"].as_str()?.rsplit_once(" \u{2014} ")?;
+            Some((window, title.to_string(), exe.to_string()))
+        })
+        .collect();
+    computer::pick_target(instruction, &apps)
+}
+
 fn read_computer_tree(
     ax: &mut crate::win::ax::WinAx,
     target: TargetBinding,
@@ -1636,15 +1649,30 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
         "inspect" if !text.is_empty() => return ask(hwnd, text, true, from_prompt),
         "computer" if !text.is_empty() => {
-            if from_prompt {
-                with_ui(|ui| {
-                    post(
-                        &ui.prompt,
-                        &serde_json::json!({"type":"notice","text":"Open the main chat to choose an app for computer control."}),
-                    );
-                });
+            let chosen = request["target"].as_str().unwrap_or_default();
+            let found = if chosen.is_empty() {
+                find_computer_target(text).map(|window| window.to_string())
             } else {
-                return ask_computer(hwnd, text, request["target"].as_str().unwrap_or_default(), false);
+                Ok(chosen.to_string())
+            };
+            // The floating prompt was opened over some app: fall back to it.
+            // The approval dialog names it before anything is inspected.
+            let found = found.or_else(|why| {
+                let mut previous = 0;
+                with_app(|app| previous = app.previous);
+                let previous = previous.to_string();
+                if from_prompt && computer_target_choices().iter().any(|a| a["target"] == previous.as_str()) {
+                    Ok(previous)
+                } else {
+                    Err(why)
+                }
+            });
+            match found {
+                Ok(target) => return ask_computer(hwnd, text, &target, from_prompt),
+                Err(why) => with_ui(|ui| {
+                    let page = if from_prompt { &ui.prompt } else { &ui.main };
+                    post(page, &serde_json::json!({"type":"notice","text":why}));
+                }),
             }
         }
         "computerTargets" if !from_prompt => with_app(|app| {
@@ -1696,6 +1724,11 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let _ = unsafe { DestroyWindow(h) };
         }
         WM_DESTROY if !is_prompt => {
+            with_ui(|ui| {
+                floating::show_orb(ui.orb, false);
+                // SAFETY: our own window.
+                let _ = unsafe { ShowWindow(ui.prompt.hwnd, SW_HIDE) };
+            });
             provider::cancel();
             with_app(|app| {
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);
