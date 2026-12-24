@@ -643,6 +643,19 @@ fn ask_model(model: &str, key: &str, prompt: String) -> Result<String, String> {
     }
 }
 
+/// The open window the request names; see [`computer::pick_target`].
+fn find_computer_target(instruction: &str) -> Result<isize, String> {
+    let apps: Vec<_> = computer_target_choices()
+        .iter()
+        .filter_map(|app| {
+            let window = app["target"].as_str()?.parse().ok()?;
+            let (title, exe) = app["label"].as_str()?.rsplit_once(" \u{2014} ")?;
+            Some((window, title.to_string(), exe.to_string()))
+        })
+        .collect();
+    computer::pick_target(instruction, &apps)
+}
+
 fn read_computer_tree(
     ax: &mut crate::win::ax::WinAx,
     target: TargetBinding,
@@ -1679,13 +1692,30 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
         "inspect" if !text.is_empty() => return ask(hwnd, text, true, from_prompt),
         "computer" if !text.is_empty() => {
-            // The prompt has no picker, so Primus finds the app.
-            let target = if from_prompt {
-                ""
+            let chosen = request["target"].as_str().unwrap_or_default();
+            let found = if chosen.is_empty() {
+                find_computer_target(text).map(|window| window.to_string())
             } else {
-                request["target"].as_str().unwrap_or_default()
+                Ok(chosen.to_string())
             };
-            return ask_computer(hwnd, text, target, from_prompt);
+            // Opened over some app: the prompt falls back to it. Otherwise
+            // Primus searches the open apps, after asking; see
+            // `approve_computer_inspection`.
+            let target = found.unwrap_or_else(|_| {
+                let mut previous = 0;
+                with_app(|app| previous = app.previous);
+                let previous = previous.to_string();
+                if from_prompt
+                    && computer_target_choices()
+                        .iter()
+                        .any(|a| a["target"] == previous.as_str())
+                {
+                    previous
+                } else {
+                    String::new()
+                }
+            });
+            return ask_computer(hwnd, text, &target, from_prompt);
         }
         "computerTargets" if !from_prompt => with_app(|app| {
             emit(
@@ -1736,6 +1766,11 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             let _ = unsafe { DestroyWindow(h) };
         }
         WM_DESTROY if !is_prompt => {
+            with_ui(|ui| {
+                floating::show_orb(ui.orb, false);
+                // SAFETY: our own window.
+                let _ = unsafe { ShowWindow(ui.prompt.hwnd, SW_HIDE) };
+            });
             provider::cancel();
             with_app(|app| {
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);

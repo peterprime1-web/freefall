@@ -99,7 +99,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   <footer class="column">
     <div id="hello">How can I help you today?</div>
     <div class="computer-row">
-      <select id="computer-target" aria-label="Open app to control"><option value="">Find the app for me</option></select>
+      <select id="computer-target" aria-label="Open app to control"><option value="">Auto: find the app from my request</option></select>
       <button id="computer-target-refresh" type="button" title="Refresh open apps">Refresh apps</button>
       <button id="computer" type="button" title="Ask Primus to use the selected app"><span>Use computer</span></button>
       <span class="fine">Name the app in your request, or let Primus look. It must be open and not minimized.</span>
@@ -370,7 +370,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "desktop") { desktop = m; updateAuthorization(); }
     else if (m.type === "computerTargets") {
       const select = $("computer-target"), selected = select.value;
-      select.replaceChildren(new Option("Find the app for me", ""));
+      select.replaceChildren(new Option("Auto: find the app from my request", ""));
       for (const app of m.apps || []) select.add(new Option(app.label, app.target));
       if ([...select.options].some(o => o.value === selected)) select.value = selected;
       if ((!m.apps || !m.apps.length) && select.dataset.asked) toast("No supported open app windows found. Open an app and refresh the list.");
