@@ -98,7 +98,12 @@ impl Chat {
             "computer" => {
                 return self.computer(
                     field("text").trim(),
-                    field("target").parse::<isize>().unwrap_or_default(),
+                    // Empty: Primus finds the app.
+                    if field("target").is_empty() {
+                        0
+                    } else {
+                        field("target").parse::<isize>().unwrap_or(-1)
+                    },
                     host,
                 );
             }
@@ -239,7 +244,7 @@ impl Chat {
         if self.busy || text.is_empty() {
             return vec![];
         }
-        if target_hwnd <= 0 {
+        if target_hwnd < 0 {
             return vec![notice("Choose an open app to control first.")];
         }
         let Some(key) = host.api_key() else {
@@ -484,9 +489,12 @@ mod tests {
     }
 
     #[test]
-    fn computer_request_requires_an_explicit_target_window() {
+    fn computer_request_without_a_choice_finds_the_app_and_rejects_a_bad_one() {
         let (mut c, mut h) = (chat(), Fake(Some("k".into())));
-        let out = c.handle(r#"{"type":"computer","text":"Click the search field"}"#, &mut h);
+        let out = c.handle(r#"{"type":"computer","text":"Click search"}"#, &mut h);
+        assert!(matches!(out.last(), Some(Action::PlanComputer { target_hwnd: 0, .. })));
+        let (mut c, mut h) = (chat(), Fake(Some("k".into())));
+        let out = c.handle(r#"{"type":"computer","text":"x","target":"nonsense"}"#, &mut h);
         assert!(matches!(out.first(), Some(Action::Emit(v)) if v["text"] == "Choose an open app to control first."));
         assert!(c.active.is_none());
         assert!(c.turns.is_empty());

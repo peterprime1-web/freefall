@@ -70,7 +70,7 @@ footer{display:flex;gap:8px;margin-top:auto}
     }
   }
   $("inspect").onclick = () => ask("inspect", "What's on my screen?");
-  $("computer").onclick = () => ask("computer", "");
+  $("computer").onclick = () => $("input").value.trim() ? ask("computer", "") : show("Type what you want done first.");
   $("open").onclick = () => post({type: "openMain"});
   $("cancel").onclick = () => post({type: "cancel"});
   document.onkeydown = e => {

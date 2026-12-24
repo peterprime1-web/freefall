@@ -99,10 +99,10 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   <footer class="column">
     <div id="hello">How can I help you today?</div>
     <div class="computer-row">
-      <select id="computer-target" aria-label="Open app to control"><option value="">Choose open app...</option></select>
+      <select id="computer-target" aria-label="Open app to control"><option value="">Find the app for me</option></select>
       <button id="computer-target-refresh" type="button" title="Refresh open apps">Refresh apps</button>
       <button id="computer" type="button" title="Ask Primus to use the selected app"><span>Use computer</span></button>
-      <span class="fine">Works while the selected app stays in the background.</span>
+      <span class="fine">Name the app in your request, or let Primus look. It must be open and not minimized.</span>
     </div>
     <div id="box">
       <textarea id="input" rows="1" placeholder="Message Primus" aria-label="Message"></textarea>
@@ -370,10 +370,10 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "desktop") { desktop = m; updateAuthorization(); }
     else if (m.type === "computerTargets") {
       const select = $("computer-target"), selected = select.value;
-      select.replaceChildren(new Option("Choose open app...", ""));
+      select.replaceChildren(new Option("Find the app for me", ""));
       for (const app of m.apps || []) select.add(new Option(app.label, app.target));
       if ([...select.options].some(o => o.value === selected)) select.value = selected;
-      if (!m.apps || !m.apps.length) toast("No supported open app windows found. Open an app and refresh the list.");
+      if ((!m.apps || !m.apps.length) && select.dataset.asked) toast("No supported open app windows found. Open an app and refresh the list.");
     }
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
@@ -393,7 +393,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   $("toggle").onclick = () => document.body.classList.toggle("closed");
   $("send").onclick = () => state.busy ? post({type: "stop"}) : send();
   $("inspect").onclick = () => { if (!state.busy) post({type:"inspect",text:$ ("input").value.trim() || "What's on my screen?"}); };
-  $("computer-target-refresh").onclick = () => post({type:"computerTargets"});
+  $("computer-target-refresh").onclick = () => { $("computer-target").dataset.asked = "1"; post({type:"computerTargets"}); };
   $("computer").onclick = () => {
     if (!state.busy && $("input").value.trim()) post({type:"computer",text:$ ("input").value.trim(),target:$ ("computer-target").value});
   };

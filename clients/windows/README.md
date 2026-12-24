@@ -42,26 +42,18 @@ never written to settings or conversation history.
 **Background activation.** A floating orb and a tray icon show that Primus is
 running. `Ctrl+Shift+Space` (changeable in Settings) or a click on the orb opens
 a small prompt. Right-click the orb or tray icon for Open, Ask about screen,
-Settings, Show/Hide orb, Pause/Resume and Exit. Closing the main window keeps
-Primus running; **Exit** quits it. The shortcut and orb never capture anything:
+Settings, Show/Hide orb, Pause/Resume and Exit. Closing the main window or
+choosing **Exit** quits Primus, orb and tray icon included. The shortcut and orb never capture anything:
 screen questions still need an explicit request, and Primus hides its own
 windows before the capture. Voice activation is not implemented.
 
-**Computer-use integration points.** Primus already has the
-native UI Automation implementation in `win::ax::WinAx` and the existing
-input path in `win::input::WinInput`, with decisions and safeguards in
-`uia.rs`, `keys.rs`, `hooks.rs`, `winlist.rs`, and `freefall-client-core`'s
-`privacy`, `plan`, and `session` modules. Future chat-triggered actions should
-go through those existing planning and execution paths, preserve target
-process binding and password-field filtering, and keep the UIA tree scoped to
-the approved app. Each action session needs an explicit user grant describing
-the target app and permitted operations, clear disclosure before sharing its
-tree or screenshot, and the existing interrupt/takeover handling. A chat
-request alone must never grant click, typing, or background input permission.
-Primus chat does not yet pass UIA trees to Gemini or execute model-proposed
-actions. Adding that requires a typed action planner and a separate,
-target-scoped control grant before the existing backends can safely be exposed
-in chat.
+**Use computer.** Type a task and choose **Use computer**. Leave the list on
+**Find the app for me** and name the app, or let Primus look: it matches your
+words against open window titles and program names, and otherwise asks Gemini,
+then reads the controls of up to three candidates. The app must be open and not
+minimized. You approve the inspection, then the plan (which names the app), then
+each consequential step. Terminals and system tools are never controlled. Stop
+with the orb, the shortcut or the tray menu.
 
 To configure Gemini, launch Primus, open **Settings**, enter a model name and
 paste a Gemini API key, then choose **Save settings**. Leave the key field
