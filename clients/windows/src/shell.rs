@@ -1808,6 +1808,13 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
     };
     let text = request["text"].as_str().unwrap_or_default().trim();
     let kind = request["type"].as_str().unwrap_or_default();
+    if matches!(kind, "send" | "computer" | "inspect") && launcher::dismisses(text) {
+        // Posted: the window must not be destroyed inside its own page's
+        // callback. Closing it quits Primus, orb and tray icon included.
+        // SAFETY: our own window.
+        let _ = unsafe { PostMessageW(Some(owner()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        return;
+    }
     if matches!(kind, "send" | "computer") && launched(hwnd, text, from_prompt) {
         return;
     }

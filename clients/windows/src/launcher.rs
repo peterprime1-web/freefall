@@ -15,6 +15,34 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The whole message dismisses Primus: "that will be all, thank you",
+/// "okay, close Primus". A bare "thank you" or "okay" does not.
+pub fn dismisses(text: &str) -> bool {
+    const FILLER: &[&str] = &[
+        "okay", "ok", "alright", "right", "so", "well", "thanks", "thank", "you", "very", "much", "please", "now",
+        "then", "primus", "for", "today", "can", "could", "yes", "no",
+    ];
+    let plain = text.to_lowercase().replace(['\'', '\u{2019}'], "");
+    let all = words(&plain);
+    let core: Vec<&str> = all.iter().map(String::as_str).filter(|w| !FILLER.contains(w)).collect();
+    let core = core.join(" ");
+    let named = all.iter().any(|w| w == "primus");
+    matches!(
+        core.as_str(),
+        "that will be all"
+            | "that would be all"
+            | "thatll be all"
+            | "that is all"
+            | "thats all"
+            | "goodbye"
+            | "good bye"
+            | "bye"
+            | "close yourself"
+            | "shut yourself down"
+    ) || (named && matches!(core.as_str(), "close" | "exit" | "quit" | "shut down"))
+        || matches!(all.join(" ").as_str(), "you can close now" | "okay you can close")
+}
+
 /// A plain request to open or close one thing, or None.
 pub fn parse(text: &str) -> Option<Request> {
     let mut said = words(text);
@@ -111,6 +139,32 @@ mod tests {
             "type open",
         ] {
             assert_eq!(parse(task), None, "{task}");
+        }
+    }
+
+    #[test]
+    fn only_a_whole_farewell_dismisses_primus() {
+        for bye in [
+            "That will be all, thank you.",
+            "that\u{2019}s all",
+            "Okay, close Primus",
+            "thank you Primus, goodbye",
+            "please exit primus now",
+            "you can close now",
+        ] {
+            assert!(dismisses(bye), "{bye}");
+        }
+        for other in [
+            "thank you",
+            "okay",
+            "close",
+            "close Notepad",
+            "is that all?  I expected more",
+            "how do I say goodbye in French",
+            "that will be all for the introduction, now write the body",
+            "how do I close Primus",
+        ] {
+            assert!(!dismisses(other), "{other}");
         }
     }
 
