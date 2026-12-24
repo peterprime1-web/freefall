@@ -7,6 +7,7 @@ use crate::computer::{self, ControlPermission, Key as ComputerKey, Plan as Compu
 use crate::conversation::Store;
 use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortcut};
 use crate::floating::{self, SystemKeys};
+use crate::launcher;
 use crate::provider::ImageInput;
 use crate::provider::{self, ChatMessage, ChatProvider, Event};
 use crate::screen_permission::ScreenPermission;
@@ -1683,12 +1684,134 @@ fn show_menu(hwnd: HWND) {
 }
 
 /// A message from the main page (`from_prompt` false) or the floating prompt.
+const NO_WINDOW: u32 = 0x0800_0000;
+/// `(name, app id)` of everything on the Start menu, Store apps included.
+static START_APPS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+fn start_apps() -> &'static [(String, String)] {
+    START_APPS.get_or_init(|| {
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ConvertTo-Json -Compress @(Get-StartApps)",
+        ]);
+        std::os::windows::process::CommandExt::creation_flags(&mut command, NO_WINDOW);
+        let listed: Vec<serde_json::Value> = command
+            .output()
+            .ok()
+            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+            .unwrap_or_default();
+        listed
+            .iter()
+            .filter_map(|app| Some((app["Name"].as_str()?.to_string(), app["AppID"].as_str()?.to_string())))
+            .collect()
+    })
+}
+
+/// Windows of other programs, minimized ones included: `(window, program, title)`.
+fn closable_windows() -> Vec<(isize, String, String)> {
+    crate::win::probe::windows()
+        .into_iter()
+        .filter(|(_, info)| info.owner.pid != std::process::id())
+        .filter_map(|(window, info)| {
+            let image = crate::win::probe::image_path(info.owner.pid)?;
+            let program = image.rsplit(['\\', '/']).next()?.to_string();
+            let title = crate::win::probe::title(window);
+            (!title.trim().is_empty()).then_some((window, program, title))
+        })
+        .collect()
+}
+
+/// Does an open or close request and says what happened. None means this is
+/// not one, or names no app, so it is handled as usual.
+fn launch(text: &str) -> Option<String> {
+    match launcher::parse(text)? {
+        launcher::Request::Open(name) => {
+            let apps = start_apps();
+            let names: Vec<String> = apps.iter().map(|a| a.0.clone()).collect();
+            match launcher::matches(&name, &names).as_slice() {
+                [] => None,
+                [one] => {
+                    let (app, id) = &apps[*one];
+                    // The id comes from Windows' own list and is one argument.
+                    let started = std::process::Command::new("explorer.exe")
+                        .arg(format!("shell:AppsFolder\\{id}"))
+                        .spawn();
+                    Some(match started {
+                        Ok(_) => format!("Opening {app}."),
+                        Err(e) => format!("I could not open {app}: {e}"),
+                    })
+                }
+                many => Some(format!(
+                    "Which one should I open: {}?",
+                    many.iter().map(|i| names[*i].as_str()).collect::<Vec<_>>().join(", ")
+                )),
+            }
+        }
+        launcher::Request::Close(name) => {
+            let open = closable_windows();
+            let listed: Vec<(String, String)> = open.iter().map(|w| (w.1.clone(), w.2.clone())).collect();
+            match launcher::windows_to_close(&name, &listed) {
+                Ok(found) if found.is_empty() => None,
+                Ok(found) => {
+                    for i in &found {
+                        // Like clicking X: the app can still ask to save.
+                        // SAFETY: a stale window handle only makes this fail.
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(crate::win::probe::hwnd(open[*i].0)),
+                                WM_CLOSE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                    Some(format!(
+                        "Asked {} to close. If there is unsaved work, it may ask you first.",
+                        open[found[0]].2
+                    ))
+                }
+                Err(titles) => Some(format!("Which one should I close: {}?", titles.join("; "))),
+            }
+        }
+    }
+}
+
+/// Handles "open X" and "close X" without a model or an API key.
+fn launched(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
+    let mut ready = false;
+    with_app(|app| ready = !app.chat.is_busy() && !app.capturing && !app.paused);
+    if !ready {
+        return false;
+    }
+    // No borrow here: listing windows and apps can take a moment.
+    let Some(reply) = launch(text) else { return false };
+    with_app(|app| {
+        app.from_prompt = from_prompt;
+        if from_prompt {
+            let actions = app.chat.handle(r#"{"type":"new"}"#, &mut app.host);
+            perform(app, hwnd, actions);
+            grow_prompt();
+        }
+        let actions = app.chat.answered(text, &reply, &app.host);
+        perform(app, hwnd, actions);
+    });
+    refresh_orb();
+    true
+}
+
 fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
     let Ok(request) = serde_json::from_str::<serde_json::Value>(message) else {
         return;
     };
     let text = request["text"].as_str().unwrap_or_default().trim();
-    match request["type"].as_str().unwrap_or_default() {
+    let kind = request["type"].as_str().unwrap_or_default();
+    if matches!(kind, "send" | "computer") && launched(hwnd, text, from_prompt) {
+        return;
+    }
+    match kind {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
         "inspect" if !text.is_empty() => return ask(hwnd, text, true, from_prompt),
         "computer" if !text.is_empty() => {
@@ -2105,6 +2228,10 @@ fn start() -> Result<(), String> {
             log("could not add the tray icon");
         }
         floating::show_orb(orb, settings.orb);
+        // Listing installed apps takes a second or two; do it before it is needed.
+        let _ = thread::Builder::new().name("primus-apps".into()).spawn(|| {
+            start_apps();
+        });
 
         let (tx, rx) = mpsc::channel();
         APP.with(|cell| {

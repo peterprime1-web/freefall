@@ -175,6 +175,20 @@ impl Chat {
         out
     }
 
+    /// A request answered on this computer: both sides are kept in history.
+    pub fn answered(&mut self, text: &str, reply: &str, host: &dyn Host) -> Vec<Action> {
+        if self.active.is_none() {
+            self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
+        }
+        for (role, content) in [("user", text), ("assistant", reply)] {
+            if let (Some(db), Some(id)) = (&self.store, &self.active) {
+                let _ = db.save_message(id, role, content);
+            }
+            self.turns.push((role.into(), content.into()));
+        }
+        vec![Action::Emit(json!({"type":"accepted"})), self.state(host)]
+    }
+
     fn send(&mut self, text: &str, host: &mut dyn Host) -> Vec<Action> {
         if self.busy || text.is_empty() {
             return vec![];
@@ -463,6 +477,14 @@ mod tests {
             matches!(out.last(),Some(Action::InspectScreen{generation:0,turns,..}) if turns.last().is_some_and(|t|t.1.contains("screen")))
         );
         assert_eq!(stored(&c), ["What is on my screen?"]);
+    }
+
+    #[test]
+    fn a_locally_answered_request_needs_no_key_and_is_saved() {
+        let (mut c, h) = (chat(), Fake::default());
+        let out = c.answered("open notepad", "Opening Notepad.", &h);
+        assert!(!out.iter().any(|a| matches!(a, Action::Generate { .. })));
+        assert_eq!(stored(&c), ["open notepad", "Opening Notepad."]);
     }
 
     #[test]

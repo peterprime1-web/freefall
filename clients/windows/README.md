@@ -47,6 +47,11 @@ choosing **Exit** quits Primus, orb and tray icon included. The shortcut and orb
 screen questions still need an explicit request, and Primus hides its own
 windows before the capture. Voice activation is not implemented.
 
+**Open and close apps.** Send "open Spotify" or "close Notepad". This is done
+locally, with no model call or API key. Opening uses the Start menu list;
+closing is the same as clicking X, so the app can still ask to save. A name that
+fits several apps is asked about.
+
 **Use computer.** Type a task and choose **Use computer**. Leave the list on
 **Find the app for me** and name the app, or let Primus look: it matches your
 words against open window titles and program names, and otherwise asks Gemini,
