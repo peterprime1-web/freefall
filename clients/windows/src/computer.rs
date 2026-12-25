@@ -34,6 +34,10 @@ pub fn blocked_app(image: &str) -> bool {
     BLOCKED.contains(&stem(image).as_str())
 }
 
+pub fn browser_app(image: &str) -> bool {
+    ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"].contains(&stem(image).as_str())
+}
+
 /// Model replies often arrive inside a Markdown code fence.
 fn json(raw: &str) -> Option<Value> {
     let start = raw.find('{')?;
@@ -412,7 +416,7 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
                 StepAction::Press
             }
             "focus" if matches!(target.role.as_str(), "field" | "combobox" | "document") => StepAction::Focus,
-            "type" if matches!(target.role.as_str(), "field" | "combobox") => {
+            "type" if matches!(target.role.as_str(), "field" | "combobox" | "document") => {
                 StepAction::Type(text(row, "text", MAX_TYPE_CHARS)?)
             }
             "scroll" if matches!(target.role.as_str(), "document" | "group" | "text" | "row") => {
@@ -600,6 +604,17 @@ pub fn find_revalidated_element(original: &AxElement, current: &[AxElement]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_such_as_the_notepad_editor_takes_text() {
+        let elements: Vec<AxElement> = serde_json::from_value(serde_json::json!([
+            {"n": 1, "role": "document", "title": "Text editor", "x": 0, "y": 0, "w": 100, "h": 100}
+        ]))
+        .unwrap();
+        let raw = r#"{"summary":"Write","steps":[{"element":1,"action":"type","text":"Once","reason":"story"}]}"#;
+        let plan = parse_plan(raw, &elements).unwrap();
+        assert_eq!(plan.steps[0].action, StepAction::Type("Once".into()));
+    }
 
     fn el(n: u32, role: &str, title: &str) -> AxElement {
         AxElement {
