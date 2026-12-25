@@ -886,7 +886,7 @@ fn run_step(
         StepAction::Focus => {
             ax.act(target, &current, &AxAction::Focus)?;
         }
-        // An editor such as Notepad's has no value to set: the text is typed
+        // An editor such as Notepad's has no value to set: the text is pasted
         // at its end, with the window in front.
         StepAction::Type(text) if current.role == "document" => {
             let image = crate::win::probe::image_path(target.pid).unwrap_or_default();
@@ -908,9 +908,13 @@ fn run_step(
                 PlannedEvent::KeyDown { key: "end".into() },
                 PlannedEvent::KeyUp { key: "end".into() },
                 PlannedEvent::KeyUp { key: "ctrl".into() },
-                PlannedEvent::Unicode { text: text.clone() },
+                PlannedEvent::KeyDown { key: "ctrl".into() },
+                PlannedEvent::KeyDown { key: "v".into() },
+                PlannedEvent::KeyUp { key: "v".into() },
+                PlannedEvent::KeyUp { key: "ctrl".into() },
             ];
-            input.post(&events, Mode::Drive, Some(target))?;
+            // Pasted, not typed: see win::clipboard.
+            crate::win::clipboard::lend(text, || input.post(&events, Mode::Drive, Some(target)))?;
         }
         StepAction::Type(text) => {
             ax.act(target, &current, &AxAction::Insert(text.clone()))?;
@@ -995,10 +999,9 @@ fn run_step(
     let verified = match &step.action {
         StepAction::Type(text) if current.role == "document" => {
             // Read here only to check the result; it is not sent anywhere.
-            let flat = |s: &str| s.replace(['\r', '\n'], "");
             computer::find_revalidated_element(original, &after)
                 .and_then(|e| ax.document_text(target, &e))
-                .is_ok_and(|all| flat(&all).contains(&flat(text)))
+                .is_ok_and(|all| computer::holds_typed(&all, text))
         }
         StepAction::Type(text) => computer::find_revalidated_element(original, &after)
             .is_ok_and(|e| e.value.as_deref().is_some_and(|v| v.contains(text.as_str()))),
@@ -1084,6 +1087,17 @@ fn execute_computer_plan(
                 if let Some(problem) = &problem {
                     report.push(' ');
                     report.push_str(problem);
+                }
+                // Text that may be partly or wholly in place is never planned
+                // again: that writes it twice.
+                let typing_failed = problem.is_some()
+                    && plan
+                        .steps
+                        .get(verified + unchecked)
+                        .is_some_and(|s| matches!(s.action, StepAction::Type(_)));
+                if typing_failed {
+                    report.push_str(" Primus stopped so it does not type the text twice. Check the document.");
+                    return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
                 }
                 if problem.is_none() && !plan.more {
                     return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
