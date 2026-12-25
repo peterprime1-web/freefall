@@ -157,6 +157,35 @@ pub enum Key {
     Tab,
     Escape,
     Enter,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+impl Key {
+    /// Keys a plan may press. None needs a modifier, so none is a shortcut.
+    const ALL: &[(&str, Key)] = &[
+        ("tab", Key::Tab),
+        ("escape", Key::Escape),
+        ("enter", Key::Enter),
+        ("up", Key::Up),
+        ("down", Key::Down),
+        ("left", Key::Left),
+        ("right", Key::Right),
+        ("home", Key::Home),
+        ("end", Key::End),
+        ("pageup", Key::PageUp),
+        ("pagedown", Key::PageDown),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Key::ALL.iter().find(|(_, k)| *k == self).map_or("", |(n, _)| n)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,13 +344,11 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
                 StepAction::Scroll { direction, notches }
             }
             "key" => {
-                let key = match row["key"].as_str() {
-                    Some("tab") => Key::Tab,
-                    Some("escape") => Key::Escape,
-                    Some("enter") => Key::Enter,
-                    _ => return Err("computer plan requested a keyboard key outside the allowlist".into()),
-                };
-                StepAction::Key(key)
+                let key = Key::ALL
+                    .iter()
+                    .find(|(name, _)| row["key"].as_str() == Some(name))
+                    .ok_or("computer plan requested a keyboard key outside the allowlist")?;
+                StepAction::Key(key.1)
             }
             _ => {
                 return Err(format!(
@@ -568,5 +595,16 @@ mod tests {
         assert!(!permission.authorizes(b));
         permission.revoke();
         assert!(!permission.authorizes(a));
+    }
+
+    #[test]
+    fn only_listed_keys_are_accepted_and_each_can_be_sent() {
+        for (name, key) in Key::ALL {
+            assert_eq!(key.name(), *name);
+            assert!(crate::keys::virtual_key(name).is_ok(), "{name}");
+        }
+        for name in ["delete", "win", "ctrl", "f4"] {
+            assert!(!Key::ALL.iter().any(|(n, _)| *n == name), "{name}");
+        }
     }
 }

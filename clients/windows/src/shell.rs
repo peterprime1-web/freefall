@@ -3,7 +3,7 @@
 //! `crate::chat` decides, and the Gemini provider bridge generates. A second
 //! view is the floating prompt; `crate::floating` adds the orb, tray and shortcut.
 use crate::chat::{Action, Chat, Host, valid_model};
-use crate::computer::{self, ControlPermission, Key as ComputerKey, Plan as ComputerPlan, Scroll, StepAction};
+use crate::computer::{self, ControlPermission, Plan as ComputerPlan, Scroll, StepAction};
 use crate::conversation::Store;
 use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortcut};
 use crate::floating::{self, SystemKeys};
@@ -533,7 +533,7 @@ fn computer_prompt(instruction: &str, title: &str, elements: &[freefall_client_c
     let table = serde_json::to_string(elements).unwrap_or_else(|_| "[]".into());
     format!(
         "You are Primus, preparing a Windows computer task. User instruction: {instruction}\nTarget application: {title}\nAccessible controls, numbered exactly as shown: {table}\n\
-Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"scroll\"|\"key\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"key\":\"tab\"|\"escape\"|\"enter\"}}]}}. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
+Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"scroll\"|\"key\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}]}}. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
     )
 }
 
@@ -828,7 +828,7 @@ fn execute_computer_plan(
                         input.post(&[PlannedEvent::MouseMove { x:(r.left + current.x as i32 + current.w as i32/2) as f64, y:(r.top + current.y as i32 + current.h as i32/2) as f64 }, PlannedEvent::Scroll { dx:0, dy }], Mode::Background, Some(target))?.to_string()
                     }
                     StepAction::Key(key) => {
-                        let key = match key { ComputerKey::Tab => "tab", ComputerKey::Escape => "escape", ComputerKey::Enter => "enter" };
+                        let key = key.name();
                         input.post(&[PlannedEvent::KeyDown { key:key.into() }, PlannedEvent::KeyUp { key:key.into() }], Mode::Background, Some(target))?.to_string()
                     }
                 };
