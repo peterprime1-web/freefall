@@ -5,6 +5,8 @@
 pub enum Request {
     Open(String),
     Close(String),
+    /// Bring an open window to the front.
+    Switch(String),
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -55,7 +57,11 @@ pub fn parse(text: &str) -> Option<Request> {
     if said.is_empty() {
         return None;
     }
-    let verb = said.remove(0);
+    let mut verb = said.remove(0);
+    if ["switch", "go"].contains(&verb.as_str()) && said.first().is_some_and(|w| w == "to") {
+        said.remove(0);
+        verb = "switch".into();
+    }
     said.retain(|w| !["the", "app", "application", "program", "please", "for", "me", "my"].contains(&w.as_str()));
     // Longer or compound sentences are tasks, not a launch.
     if said.is_empty() || said.len() > 4 || said.iter().any(|w| ["and", "then", "in", "on"].contains(&w.as_str())) {
@@ -65,6 +71,7 @@ pub fn parse(text: &str) -> Option<Request> {
     match verb.as_str() {
         "open" | "launch" | "start" => Some(Request::Open(name)),
         "close" | "quit" | "exit" => Some(Request::Close(name)),
+        "switch" => Some(Request::Switch(name)),
         _ => None,
     }
 }
@@ -86,9 +93,9 @@ pub fn matches(query: &str, names: &[String]) -> Vec<usize> {
         .collect()
 }
 
-/// The open windows to close for `query`, as indexes into `(program, title)`.
+/// The open windows `query` means, as indexes into `(program, title)`.
 /// A program name takes all of its windows; a title must point at one program.
-pub fn windows_to_close(query: &str, open: &[(String, String)]) -> Result<Vec<usize>, Vec<String>> {
+pub fn matching_windows(query: &str, open: &[(String, String)]) -> Result<Vec<usize>, Vec<String>> {
     let query = words(query);
     let program: Vec<usize> = (0..open.len())
         .filter(|i| {
@@ -127,6 +134,8 @@ mod tests {
     #[test]
     fn only_plain_open_and_close_requests_are_taken() {
         assert_eq!(parse("Open Notepad"), Some(Request::Open("notepad".into())));
+        assert_eq!(parse("switch to Chrome"), Some(Request::Switch("chrome".into())));
+        assert_eq!(parse("go to sleep and dream"), None);
         assert_eq!(
             parse("can you close the calculator app, please"),
             Some(Request::Close("calculator".into()))
@@ -191,10 +200,10 @@ mod tests {
             ("notepad.exe".to_string(), "notes - Notepad".to_string()),
             ("winword.exe".to_string(), "notes - Word".to_string()),
         ];
-        assert_eq!(windows_to_close("chrome", &open), Ok(vec![0, 1]));
-        assert_eq!(windows_to_close("word", &open), Ok(vec![3]));
-        assert_eq!(windows_to_close("inbox", &open), Ok(vec![0]));
-        assert!(windows_to_close("notes", &open).is_err());
-        assert_eq!(windows_to_close("this tab", &open), Ok(vec![]));
+        assert_eq!(matching_windows("chrome", &open), Ok(vec![0, 1]));
+        assert_eq!(matching_windows("word", &open), Ok(vec![3]));
+        assert_eq!(matching_windows("inbox", &open), Ok(vec![0]));
+        assert!(matching_windows("notes", &open).is_err());
+        assert_eq!(matching_windows("this tab", &open), Ok(vec![]));
     }
 }

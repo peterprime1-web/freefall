@@ -19,6 +19,7 @@ use freefall_client_core::protocol::Mode;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     fs,
+    mem::ManuallyDrop,
     path::PathBuf,
     result::Result,
     sync::mpsc::{self, Receiver, Sender},
@@ -161,7 +162,9 @@ struct Ui {
 // the state is borrowed can still lay out and draw.
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static UI: OnceCell<Ui> = const { OnceCell::new() };
+    // Never dropped: releasing web view objects while the thread is torn down
+    // can hang the process, which then blocks the next launch.
+    static UI: OnceCell<ManuallyDrop<Ui>> = const { OnceCell::new() };
     static APPROVING: Cell<bool> = const { Cell::new(false) };
     static CONTROL_APPROVING: Cell<bool> = const { Cell::new(false) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -1750,10 +1753,33 @@ fn launch(text: &str) -> Option<String> {
                 )),
             }
         }
+        launcher::Request::Switch(name) => {
+            let open = closable_windows();
+            let listed: Vec<(String, String)> = open.iter().map(|w| (w.1.clone(), w.2.clone())).collect();
+            match launcher::matching_windows(&name, &listed) {
+                Ok(found) => {
+                    let (window, _, title) = &open[*found.first()?];
+                    let window = crate::win::probe::hwnd(*window);
+                    // SAFETY: a stale window handle only makes these fail.
+                    let switched = unsafe {
+                        if IsIconic(window).as_bool() {
+                            let _ = ShowWindow(window, SW_RESTORE);
+                        }
+                        SetForegroundWindow(window).as_bool()
+                    };
+                    Some(if switched {
+                        format!("Switched to {title}.")
+                    } else {
+                        format!("Windows would not let me switch to {title}. Click it in the taskbar.")
+                    })
+                }
+                Err(titles) => Some(format!("Which one should I switch to: {}?", titles.join("; "))),
+            }
+        }
         launcher::Request::Close(name) => {
             let open = closable_windows();
             let listed: Vec<(String, String)> = open.iter().map(|w| (w.1.clone(), w.2.clone())).collect();
-            match launcher::windows_to_close(&name, &listed) {
+            match launcher::matching_windows(&name, &listed) {
                 Ok(found) if found.is_empty() => None,
                 Ok(found) => {
                     for i in &found {
@@ -1779,7 +1805,7 @@ fn launch(text: &str) -> Option<String> {
     }
 }
 
-/// Handles "open X" and "close X" without a model or an API key.
+/// Handles "open X", "close X" and "switch to X" without a model or API key.
 fn launched(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
     let mut ready = false;
     with_app(|app| ready = !app.chat.is_busy() && !app.capturing && !app.paused);
@@ -2145,6 +2171,28 @@ fn listen(owner: HWND, view: &ICoreWebView2, from_prompt: bool) -> windows::core
     }
 }
 
+/// Shows the window of the instance that is already running. False if it has
+/// none that answers, after giving one that is still starting time to.
+fn show_running() -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: messages to a window found by name; a stale handle fails.
+        unsafe {
+            if let Ok(running) = FindWindowW(w!("PrimusWebShell"), w!("Primus"))
+                && SendMessageTimeoutW(running, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None).0 != 0
+            {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(running), WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+                return true;
+            }
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn start() -> Result<(), String> {
     let fail = |e: windows::core::Error| e.to_string();
     // SAFETY: standard window setup on the UI thread.
@@ -2153,11 +2201,12 @@ fn start() -> Result<(), String> {
         // stays open for the life of the process.
         CreateMutexW(None, false, w!("Local\\PrimusDesktop")).map_err(fail)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(running) = FindWindowW(w!("PrimusWebShell"), w!("Primus")) {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = PostMessageW(Some(running), WM_SHOW_MAIN, WPARAM(0), LPARAM(0));
+            if show_running() {
+                log("Primus is already running; showed its window");
+                return Ok(());
             }
-            return Ok(());
+            // A leftover process must not stop Primus from opening.
+            log("an earlier Primus is not responding; starting anyway");
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(fail)?;
@@ -2270,11 +2319,11 @@ fn start() -> Result<(), String> {
         main.view.NavigateToString(&HSTRING::from(PAGE)).map_err(fail)?;
         prompt.view.NavigateToString(&HSTRING::from(PROMPT)).map_err(fail)?;
         UI.with(|ui| {
-            let _ = ui.set(Ui {
+            let _ = ui.set(ManuallyDrop::new(Ui {
                 main: main.clone(),
                 prompt,
                 orb,
-            });
+            }));
         });
         reveal(&main, SW_SHOW);
         focus(&main);
@@ -2293,7 +2342,11 @@ fn start() -> Result<(), String> {
 /// Runs the window until it is closed. A startup failure is shown in a dialog,
 /// because the app has no console.
 pub fn run() -> Result<(), String> {
+    log("starting");
+    // There is no console, so a crash would otherwise leave no trace.
+    std::panic::set_hook(Box::new(|info| log(&format!("crashed: {info}"))));
     start().inspect_err(|e| {
+        log(&format!("could not start: {e}"));
         // SAFETY: both strings live for the call.
         unsafe { MessageBoxW(None, &HSTRING::from(e.as_str()), w!("Primus"), MB_OK | MB_ICONERROR) };
     })
