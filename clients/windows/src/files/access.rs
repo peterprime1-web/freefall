@@ -23,11 +23,30 @@ const SYSTEM_DIRS: &[&str] = &["windows", "program files", "program files (x86)"
 pub fn secret(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    name.starts_with(".env")
+    let stem = name.split('.').next().unwrap_or_default();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "credential",
+        "accesskey",
+        "service-account",
+        "serviceaccount",
+        "private_key",
+        "privatekey",
+        "recovery code",
+        "recovery-code",
+        "seed phrase",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+        || ["token", "tokens", "id_ecdsa", "id_dsa"].contains(&stem)
+        || ext == "env"
+        || name.starts_with(".env")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
         || ["pem", "key", "pfx", "p12", "kdbx", "ppk", "keystore", "jks"].contains(&ext.as_str())
-        || ["credentials", "credentials.json", "secrets.json", ".npmrc", ".netrc"].contains(&name.as_str())
+        || [".npmrc", ".netrc", ".pgpass", ".git-credentials"].contains(&name.as_str())
 }
 
 pub fn private_dir(name: &str) -> bool {
@@ -46,9 +65,11 @@ impl Access {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        Access {
-            roots: roots.into_iter().map(PathBuf::from).filter(|p| p.is_dir()).collect(),
+        let mut access = Access::default();
+        for root in roots.into_iter().map(PathBuf::from).filter(|p| p.is_dir()) {
+            access.include(root);
         }
+        access
     }
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
@@ -90,10 +111,16 @@ impl Access {
         {
             return Err("Choose folders such as Documents or Downloads, not your whole user folder.".into());
         }
-        if !self.roots.contains(&folder) {
+        self.include(folder);
+        Ok(())
+    }
+
+    /// Folders never overlap, so no file is ever seen twice.
+    fn include(&mut self, folder: PathBuf) {
+        if !self.roots.iter().any(|r| folder.starts_with(r)) {
+            self.roots.retain(|r| !r.starts_with(&folder));
             self.roots.push(folder);
         }
-        Ok(())
     }
 
     pub fn remove(&mut self, index: usize) {
@@ -214,6 +241,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overlapping_folders_are_merged() {
+        let t = Temp::new();
+        fs::create_dir_all(t.0.join("School")).expect("dirs");
+        let mut access = Access::default();
+        access.add(&t.0.join("School"), None).expect("child");
+        access.add(&t.0, None).expect("parent");
+        access.add(&t.0.join("School"), None).expect("again");
+        assert_eq!(access.roots(), [t.0.clone()]);
+    }
+
+    #[test]
     fn the_folder_list_survives_a_restart() {
         let t = Temp::new();
         let store = Temp::new();
@@ -224,7 +262,18 @@ pub(crate) mod tests {
 
     #[test]
     fn key_files_are_secret() {
-        for name in [".env", ".env.local", "server.pem", "id_rsa", "Passwords.kdbx"] {
+        for name in [
+            ".env",
+            ".env.local",
+            "server.pem",
+            "id_rsa",
+            "Passwords.kdbx",
+            "passwords.txt",
+            "secrets.yaml",
+            "client_secret_1.json",
+            "credentials.csv",
+            "accessKeys.csv",
+        ] {
             assert!(secret(Path::new(name)), "{name}");
         }
         assert!(!secret(Path::new("notes.txt")));

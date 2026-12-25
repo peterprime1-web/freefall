@@ -25,6 +25,17 @@ pub trait Host {
     fn stopped(&self) -> bool;
 }
 
+/// What one request leaves for the next in the same conversation.
+#[derive(Clone, Debug, Default)]
+pub struct Memory {
+    /// The files the last answer showed, in the order shown.
+    pub files: Vec<PathBuf>,
+    /// For each duplicate listed, the copy that is to be kept.
+    pub keepers: Vec<(PathBuf, PathBuf)>,
+    /// A request waiting for the user's answer to a question.
+    pub question: Option<String>,
+}
+
 pub struct Session<'a> {
     pub access: &'a Access,
     pub host: &'a dyn Host,
@@ -33,8 +44,9 @@ pub struct Session<'a> {
     /// Unix seconds and the local offset from UTC in seconds.
     pub now: i64,
     pub offset: i64,
-    /// The files the last answer listed.
-    pub previous: &'a mut Vec<PathBuf>,
+    pub memory: &'a mut Memory,
+    /// Set when files were changed.
+    pub changed: bool,
 }
 
 /// Year, month and day of a Unix time.
@@ -90,9 +102,12 @@ impl Session<'_> {
     /// The files a request is about.
     fn select(&self, query: &Query, previous: bool) -> search::Found {
         let stop = || self.host.stopped();
-        if previous && !self.previous.is_empty() {
+        if previous {
             let mut found = search::scan(self.access, &stop);
-            found.entries.retain(|e| self.previous.contains(&e.path));
+            // In the order shown, so "the second one" is the second one.
+            let order = |p: &Path| self.memory.files.iter().position(|f| f == p);
+            found.entries.retain(|e| order(&e.path).is_some());
+            found.entries.sort_by_key(|e| order(&e.path));
             return found;
         }
         search::search(self.access, query, &stop)
@@ -106,24 +121,38 @@ impl Session<'_> {
             ));
         }
         let folders = self.folders();
-        let prompt = plan::intent_prompt(instruction, &folders, &self.day(self.now), self.previous.len());
+        // An answer to our question continues that request.
+        let instruction = match self.memory.question.take() {
+            Some(asked) => format!("{asked}\nThe user then answered: {instruction}"),
+            None => instruction.to_string(),
+        };
+        let instruction = instruction.as_str();
+        let prompt = plan::intent_prompt(instruction, &folders, &self.day(self.now), self.memory.files.len());
         let intent = plan::parse_intent(&self.host.ask(prompt)?, self.now)?;
         self.check_stop()?;
         let reply = match &intent.task {
             Task::Chat => return Ok(None),
-            Task::Clarify(question) => question.clone(),
+            Task::Clarify(question) => self.clarify(instruction, question),
             Task::Undo => self.undo()?,
             Task::History => self.history(),
             task => {
                 self.host.progress("Looking through your allowed folders…");
                 let found = self.select(&intent.query, intent.previous);
                 self.check_stop()?;
+                if intent.previous && found.entries.is_empty() {
+                    return Ok(Some(
+                        "I'm not sure which files you mean. Ask me to find them first, or name them.".into(),
+                    ));
+                }
                 let mut reply = match task {
                     Task::Find => self.list(&found.entries),
                     Task::Duplicates => self.duplicates(&found.entries),
                     Task::Read => self.read(instruction, &found.entries)?,
                     Task::Change => self.change(instruction, &found.entries)?,
-                    Task::Organise(by) => self.organise(by, &found.entries, intent.query.folder.is_some())?,
+                    Task::Organise(by) => {
+                        let folder = intent.query.folder.as_deref();
+                        self.organise(by, &found.entries, folder, intent.previous)?
+                    }
                     // A new document draws on files only when some were meant.
                     _ => {
                         let narrowed = intent.previous || intent.query != Query::default();
@@ -140,6 +169,11 @@ impl Session<'_> {
         Ok(Some(reply))
     }
 
+    fn clarify(&mut self, instruction: &str, question: &str) -> String {
+        self.memory.question = Some(format!("{instruction}\nYou asked: {question}"));
+        question.to_string()
+    }
+
     fn check_stop(&self) -> Result<(), String> {
         if self.host.stopped() {
             return Err("Stopped.".into());
@@ -148,7 +182,8 @@ impl Session<'_> {
     }
 
     fn list(&mut self, entries: &[Entry]) -> String {
-        *self.previous = entries.iter().take(MAX_LISTED).map(|e| e.path.clone()).collect();
+        self.memory.files = entries.iter().take(SHOWN).map(|e| e.path.clone()).collect();
+        self.memory.keepers.clear();
         if entries.is_empty() {
             return "I found no matching files in your allowed folders.".into();
         }
@@ -158,7 +193,7 @@ impl Session<'_> {
         }
         if entries.len() > SHOWN {
             out.push_str(&format!(
-                "\n\n…and {} more. Narrow the request to see them.",
+                "\n\n…and {} more. \"Them\" means only the {SHOWN} shown; narrow the request to work on others.",
                 entries.len() - SHOWN
             ));
         }
@@ -169,10 +204,12 @@ impl Session<'_> {
         self.host.progress("Comparing file contents…");
         let groups = search::duplicates(entries, &|| self.host.stopped());
         // "Delete them" then means the extra copies, never every copy.
-        *self.previous = groups
+        self.memory.keepers = groups
             .iter()
-            .flat_map(|g| g.iter().skip(1).map(|e| e.path.clone()))
+            .take(SHOWN)
+            .flat_map(|g| g.iter().skip(1).map(|e| (e.path.clone(), g[0].path.clone())))
             .collect();
+        self.memory.files = self.memory.keepers.iter().map(|k| k.0.clone()).collect();
         if groups.is_empty() {
             return "I found no identical files.".into();
         }
@@ -224,7 +261,12 @@ impl Session<'_> {
             };
             return Ok(why);
         }
-        *self.previous = entries.iter().take(MAX_LISTED).map(|e| e.path.clone()).collect();
+        self.memory.files = entries
+            .iter()
+            .filter(|e| documents.iter().any(|d| d.0 == e.relative))
+            .map(|e| e.path.clone())
+            .collect();
+        self.memory.keepers.clear();
         let (context, partial) = docs::relevant(&documents, instruction, CONTEXT);
         self.host.progress(&format!("Reading {} document(s)…", documents.len()));
         let answer = self.host.ask(format!(
@@ -246,7 +288,11 @@ impl Session<'_> {
         let batch = ops::validate(wanted, self.access)?;
         let highest = batch.iter().map(ops::risk).max().unwrap_or(Risk::Low);
         if highest > Risk::Low {
-            let lines: Vec<String> = batch.iter().map(ops::describe).collect();
+            // Removals first, so none hides below the end of the list.
+            let mut ordered: Vec<&Op> = batch.iter().collect();
+            ordered.sort_by_key(|op| std::cmp::Reverse(ops::risk(op)));
+            let lines: Vec<String> = ordered.iter().map(|op| ops::describe(op)).collect();
+            let removals = batch.iter().filter(|op| ops::risk(op) == Risk::High).count();
             let count = lines.len();
             // The whole list goes into the chat; the dialog shows the start.
             if count > 15 {
@@ -256,6 +302,9 @@ impl Session<'_> {
             let mut text = lines.iter().take(15).cloned().collect::<Vec<_>>().join("\n");
             if count > 15 {
                 text.push_str(&format!("\n…and {} more, all listed in the chat.", count - 15));
+            }
+            if removals > 0 {
+                text = format!("{removals} file(s) will go to the Recycle Bin.\n\n{text}");
             }
             let title = if highest == Risk::High {
                 "Confirm: files go to the Recycle Bin"
@@ -268,6 +317,18 @@ impl Session<'_> {
             }
         }
         self.check_stop()?;
+        // A duplicate is removed only while its kept twin is still identical.
+        for op in &batch {
+            let Op::Recycle(path) = op else { continue };
+            let keeper = self.memory.keepers.iter().find(|k| &k.0 == path).map(|k| &k.1);
+            let kept_too = |k: &PathBuf| batch.contains(&Op::Recycle(k.clone()));
+            if keeper.is_some_and(|k| kept_too(k) || !search::same_content(path, k)) {
+                return Ok(format!(
+                    "{} is no longer an exact copy of a file that stays. Nothing was changed; ask me to find duplicates again.",
+                    display(path)
+                ));
+            }
+        }
         let report = ops::execute(&batch, self.trash, self.journal, self.now, &|| self.host.stopped());
         let mut out = format!(
             "Done and checked: {} of {} change(s).\n",
@@ -280,7 +341,19 @@ impl Session<'_> {
         if let Some(why) = report.stopped {
             out.push_str(&format!("\n\nStopped early: {why}"));
         }
+        self.changed |= !report.done.is_empty();
+        // "Them" now means the files where they are now.
+        let after: Vec<PathBuf> = batch
+            .iter()
+            .filter_map(|op| match op {
+                Op::Move(_, p) | Op::Copy(_, p) | Op::CreateFile(p, _) => Some(p.clone()),
+                _ => None,
+            })
+            .filter(|p| p.exists())
+            .collect();
         if !report.done.is_empty() {
+            self.memory.files = after;
+            self.memory.keepers.clear();
             out.push_str("\n\nSay \"undo the last file change\" to reverse this.");
         }
         Ok(out)
@@ -305,7 +378,7 @@ impl Session<'_> {
         let reply = self.host.ask(prompt)?;
         self.check_stop()?;
         let changes = match plan::parse_changes(&reply, listed.len(), self.access.roots())? {
-            Changes::Clarify(question) => return Ok(question),
+            Changes::Clarify(question) => return Ok(self.clarify(instruction, &question)),
             Changes::Plan(changes) => changes,
         };
         // A shortened list must not turn "all of them" into "some of them".
@@ -329,43 +402,55 @@ impl Session<'_> {
         self.apply(wanted)
     }
 
-    fn organise(&mut self, by: &[By], entries: &[Entry], in_folder: bool) -> Result<String, String> {
-        let base_of = |e: &Entry| -> PathBuf {
-            // Inside the named folder if one was given, else the allowed folder.
-            match e.path.parent() {
-                Some(parent) if in_folder => parent.to_path_buf(),
-                _ => self.access.roots()[e.root].clone(),
-            }
-        };
+    fn organise(&mut self, by: &[By], entries: &[Entry], folder: Option<&str>, chosen: bool) -> Result<String, String> {
+        let folder = folder.map(|f| f.replace('\\', "/").trim_matches('/').to_lowercase());
         let mut wanted = Vec::new();
+        let mut taken = Vec::new();
+        let mut clashes = 0;
         for e in entries {
+            let Some(parent) = e.path.parent() else { continue };
+            // Only the files lying in that folder: subfolders are the user's
+            // own arrangement and stay as they are.
+            let here = chosen
+                || match &folder {
+                    Some(f) => search::folder_of(self.access, e).ends_with(f.as_str()),
+                    None => self.access.roots().get(e.root).is_some_and(|r| r == parent),
+                };
+            if !here {
+                continue;
+            }
             let (year, month, _) = date(e.modified + self.offset);
-            let mut target = base_of(e);
+            let mut sorted = PathBuf::new();
             for step in by {
-                target.push(match step {
+                sorted.push(match step {
                     By::Year => year.to_string(),
                     By::Month => format!("{year}-{month:02}"),
                     By::Type => kind(&e.path).to_string(),
                 });
             }
-            target.push(e.path.file_name().unwrap_or_default());
-            // Files already in place are left alone.
-            let settled = e.path.parent().is_some_and(|p| {
-                p.ends_with(
-                    target
-                        .parent()
-                        .and_then(|t| t.strip_prefix(base_of(e)).ok())
-                        .unwrap_or(Path::new("-")),
-                )
-            });
-            if target != e.path && !settled {
-                wanted.push(Op::Move(e.path.clone(), target));
+            if parent.ends_with(&sorted) {
+                continue;
             }
+            let target = parent.join(sorted).join(e.path.file_name().unwrap_or_default());
+            let key = target.to_string_lossy().to_lowercase();
+            if target.exists() || taken.contains(&key) {
+                clashes += 1;
+                continue;
+            }
+            taken.push(key);
+            wanted.push(Op::Move(e.path.clone(), target));
         }
-        if wanted.is_empty() {
-            return Ok("There is nothing to reorganise.".into());
+        let mut reply = if wanted.is_empty() {
+            "There is nothing to reorganise.".into()
+        } else {
+            self.apply(wanted)?
+        };
+        if clashes > 0 {
+            reply.push_str(&format!(
+                "\n\n{clashes} file(s) stay where they are because that name is already taken there."
+            ));
         }
-        self.apply(wanted)
+        Ok(reply)
     }
 
     fn create(&mut self, instruction: &str, sources: &[Entry]) -> Result<String, String> {
@@ -431,7 +516,7 @@ impl Session<'_> {
         if !path.exists() {
             return Ok(report);
         }
-        *self.previous = vec![path.clone()];
+        self.memory.files = vec![path.clone()];
         let mut out = format!("Created {}. Open it to check the content.", display(&path));
         if replaced {
             out.push_str(" Some characters are not in the PDF font and appear as \"?\"; use Word format to keep them.");
@@ -457,7 +542,10 @@ impl Session<'_> {
         if !self.host.confirm("Undo file changes", &text) {
             return Ok("Cancelled. Nothing was changed.".into());
         }
-        Ok(ops::undo(self.journal, self.access, self.trash)?.join("\n"))
+        let lines = ops::undo(self.journal, self.access, self.trash, &|| self.host.stopped())?;
+        self.changed = true;
+        self.memory.files.clear();
+        Ok(lines.join("\n"))
     }
 
     fn history(&self) -> String {
@@ -510,7 +598,7 @@ mod tests {
         }
     }
 
-    fn run(t: &Temp, yes: bool, replies: &[&str], instruction: &str, previous: &mut Vec<PathBuf>) -> (String, Fake) {
+    fn run(t: &Temp, yes: bool, replies: &[&str], instruction: &str, memory: &mut Memory) -> (String, Fake) {
         let store = Temp::new();
         let access = t.access();
         let host = Fake {
@@ -527,7 +615,8 @@ mod tests {
             journal: &store.0.join("h.json"),
             now: 1_798_000_000,
             offset: 3600,
-            previous,
+            memory,
+            changed: false,
         }
         .run(instruction)
         .expect("run")
@@ -545,13 +634,13 @@ mod tests {
     fn a_question_sends_only_excerpts_and_names_what_was_read() {
         let t = Temp::new();
         t.file("plan.txt", "The deadline is 3 March.");
-        t.file("secret.pem", "PRIVATE");
+        t.file("server.pem", "PRIVATE");
         let (out, host) = run(
             &t,
             true,
             &[r#"{"task":"read"}"#, "3 March [plan.txt, lines 1-1]"],
             "when is the deadline in my documents",
-            &mut Vec::new(),
+            &mut Memory::default(),
         );
         assert!(out.contains("3 March") && out.contains("Read: plan.txt"), "{out}");
         let asked = host.asked.borrow();
@@ -570,10 +659,10 @@ mod tests {
             r#"{"task":"change","query":{"extensions":["pdf"]}}"#,
             r#"{"changes":[{"op":"move","file":0,"to":{"root":0,"path":"Research"}}]}"#,
         ];
-        let (out, host) = run(&t, false, &replies, "move my pdf files", &mut Vec::new());
+        let (out, host) = run(&t, false, &replies, "move my pdf files", &mut Memory::default());
         assert!(out.starts_with("Cancelled") && a.exists(), "{out}");
         assert_eq!(host.confirms.borrow().len(), 1);
-        let (out, _) = run(&t, true, &replies, "move my pdf files", &mut Vec::new());
+        let (out, _) = run(&t, true, &replies, "move my pdf files", &mut Memory::default());
         assert!(out.contains("Done and checked: 1 of 1"), "{out}");
         assert!(t.0.join("Research/a.pdf").exists() && !a.exists());
     }
@@ -583,15 +672,15 @@ mod tests {
         let t = Temp::new();
         t.file("a.txt", "same");
         t.file("copy of a.txt", "same");
-        let mut previous = Vec::new();
+        let mut memory = Memory::default();
         run(
             &t,
             true,
             &[r#"{"task":"duplicates"}"#],
             "find duplicate files",
-            &mut previous,
+            &mut memory,
         );
-        assert_eq!(previous.len(), 1);
+        assert_eq!(memory.files.len(), 1);
         let (out, host) = run(
             &t,
             true,
@@ -600,7 +689,7 @@ mod tests {
                 r#"{"changes":[{"op":"delete","file":0}]}"#,
             ],
             "delete the duplicate files",
-            &mut previous,
+            &mut memory,
         );
         assert!(out.contains("1 of 1"), "{out}");
         assert!(host.confirms.borrow()[0].contains("Recycle Bin"));
@@ -613,10 +702,22 @@ mod tests {
         t.file("a.pdf", "a");
         t.file("b.jpg", "b");
         let replies = [r#"{"task":"organise","by":["type"]}"#];
-        let (out, _) = run(&t, true, &replies, "organise these files by type", &mut Vec::new());
+        let (out, _) = run(
+            &t,
+            true,
+            &replies,
+            "organise these files by type",
+            &mut Memory::default(),
+        );
         assert!(out.contains("2 of 2"), "{out}");
         assert!(t.0.join("PDF/a.pdf").exists() && t.0.join("Images/b.jpg").exists());
-        let (again, _) = run(&t, true, &replies, "organise these files by type", &mut Vec::new());
+        let (again, _) = run(
+            &t,
+            true,
+            &replies,
+            "organise these files by type",
+            &mut Memory::default(),
+        );
         assert!(again.contains("nothing to reorganise"), "{again}");
     }
 
@@ -628,7 +729,7 @@ mod tests {
             r#"{"task":"create"}"#,
             r##"{"name":"r.docx","to":{"root":0},"markdown":"# Report"}"##,
         ];
-        let (out, host) = run(&t, true, &replies, "create a report document", &mut Vec::new());
+        let (out, host) = run(&t, true, &replies, "create a report document", &mut Memory::default());
         assert!(out.contains("r (2).docx"), "{out}");
         assert_eq!(
             std::fs::read_to_string(t.0.join("r.docx")).ok().as_deref(),
@@ -653,10 +754,73 @@ mod tests {
             journal: Path::new("unused"),
             now: 0,
             offset: 0,
-            previous: &mut Vec::new(),
+            memory: &mut Memory::default(),
+            changed: false,
         }
         .run("find my files");
         assert!(out.is_ok_and(|o| o.is_some_and(|o| o.contains("Folders"))));
         assert!(host.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_changed_duplicate_is_not_deleted() {
+        let t = Temp::new();
+        let a = t.file("a.txt", "same");
+        let b = t.file("copy of a.txt", "same");
+        let mut memory = Memory::default();
+        run(
+            &t,
+            true,
+            &[r#"{"task":"duplicates"}"#],
+            "find duplicate files",
+            &mut memory,
+        );
+        // The one being kept is edited before the delete.
+        let keeper = memory.keepers[0].1.clone();
+        std::fs::write(&keeper, "edited").expect("edit");
+        let replies = [
+            r#"{"task":"change","use_previous":true}"#,
+            r#"{"changes":[{"op":"delete","file":0}]}"#,
+        ];
+        let (out, _) = run(&t, true, &replies, "delete the copies", &mut memory);
+        assert!(out.contains("no longer an exact copy"), "{out}");
+        assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn them_without_a_listing_changes_nothing() {
+        let t = Temp::new();
+        t.file("a.txt", "a");
+        let replies = [r#"{"task":"change","use_previous":true}"#];
+        let (out, host) = run(&t, true, &replies, "delete them", &mut Memory::default());
+        assert!(out.contains("which files you mean"), "{out}");
+        assert!(host.confirms.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_answer_to_a_question_keeps_the_first_request() {
+        let t = Temp::new();
+        let mut memory = Memory::default();
+        let ask = [r#"{"task":"clarify","question":"Which folder?"}"#];
+        run(&t, true, &ask, "move my pdf files", &mut memory);
+        let (_, host) = run(&t, true, &[r#"{"task":"find"}"#], "Research", &mut memory);
+        let asked = host.asked.borrow();
+        assert!(asked[0].contains("move my pdf files") && asked[0].contains("Research"));
+    }
+
+    #[test]
+    fn organising_leaves_subfolders_alone() {
+        let t = Temp::new();
+        t.file("a.pdf", "a");
+        t.file("project/b.pdf", "b");
+        let replies = [r#"{"task":"organise","by":["type"]}"#];
+        run(
+            &t,
+            true,
+            &replies,
+            "organise these files by type",
+            &mut Memory::default(),
+        );
+        assert!(t.0.join("PDF/a.pdf").exists() && t.0.join("project/b.pdf").exists());
     }
 }

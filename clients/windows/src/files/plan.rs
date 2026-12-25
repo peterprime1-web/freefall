@@ -77,6 +77,38 @@ pub fn file_request(text: &str) -> bool {
     words.iter().any(|w| VERBS.contains(w)) && words.iter().any(|w| THINGS.contains(w))
 }
 
+/// Whether a message points back at the files just listed, as in "delete
+/// them" or "rename the second one".
+pub fn follow_up(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const ACTIONS: &[&str] = &[
+        "delete",
+        "remove",
+        "move",
+        "rename",
+        "copy",
+        "organise",
+        "organize",
+        "sort",
+        "summarise",
+        "summarize",
+        "compare",
+        "read",
+        "extract",
+        "explain",
+        "convert",
+        "undo",
+    ];
+    const POINTERS: &[&str] = &[
+        "them", "these", "those", "it", "that", "copies", "one", "ones", "first", "second", "third", "last",
+    ];
+    words.iter().any(|w| ACTIONS.contains(w)) && words.iter().any(|w| POINTERS.contains(w))
+}
+
 fn json(raw: &str) -> Result<Value, String> {
     let bad = || "Gemini did not return a usable file plan.".to_string();
     let start = raw.find('{').ok_or_else(bad)?;
@@ -371,6 +403,16 @@ mod tests {
         for no in ["What is a binary tree?", "open Spotify", "close Primus", "undo"] {
             assert!(!file_request(no), "{no}");
         }
+        for yes in [
+            "delete them",
+            "delete the copies",
+            "rename the second one",
+            "undo that",
+            "move those to Research",
+        ] {
+            assert!(follow_up(yes), "{yes}");
+        }
+        assert!(!follow_up("what is a binary tree?"));
     }
 
     #[test]

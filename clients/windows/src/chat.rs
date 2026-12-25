@@ -11,8 +11,8 @@ pub trait Host {
     fn save_key(&mut self, key: &str) -> Result<(), String>;
     fn remove_key(&mut self);
     fn save_model(&mut self, model: &str) -> Result<(), String>;
-    /// Whether the user has allowed any folder for file requests.
-    fn has_folders(&self) -> bool {
+    /// Whether this message is a request about files in an allowed folder.
+    fn wants_files(&self, _text: &str) -> bool {
         false
     }
 }
@@ -189,6 +189,15 @@ impl Chat {
     }
 
     /// A request answered on this computer: both sides are kept in history.
+    /// Adds a report to the conversation outside any running request.
+    pub fn report(&mut self, reply: &str, host: &dyn Host) -> Vec<Action> {
+        if let (Some(db), Some(id)) = (&self.store, &self.active) {
+            let _ = db.save_message(id, "assistant", reply);
+        }
+        self.turns.push(("assistant".into(), reply.into()));
+        vec![self.state(host)]
+    }
+
     pub fn answered(&mut self, text: &str, reply: &str, host: &dyn Host) -> Vec<Action> {
         if self.active.is_none() {
             self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
@@ -224,7 +233,7 @@ impl Chat {
         vec![
             Action::Emit(json!({"type":"accepted"})),
             self.state(host),
-            if host.has_folders() && crate::files::plan::file_request(text) {
+            if host.wants_files(text) {
                 Action::Files {
                     generation: self.generation,
                     model: self.model.clone(),
@@ -534,8 +543,8 @@ mod tests {
             fn save_model(&mut self, _: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn has_folders(&self) -> bool {
-                self.0
+            fn wants_files(&self, text: &str) -> bool {
+                self.0 && crate::files::plan::file_request(text)
             }
         }
         let send = |folders| {

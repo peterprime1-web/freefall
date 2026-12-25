@@ -121,12 +121,22 @@ pub fn extension(path: &Path) -> String {
     path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
-fn matches(e: &Entry, q: &Query) -> bool {
+/// The folder a file is in, starting from the allowed folder's name.
+pub fn folder_of(access: &Access, e: &Entry) -> String {
+    let root = access.roots().get(e.root).and_then(|r| r.file_name());
+    let root = root.unwrap_or_default().to_string_lossy();
+    let below = e.relative.rsplit_once('/').map_or("", |p| p.0);
+    format!("{root}/{below}").trim_end_matches('/').to_lowercase()
+}
+
+fn matches(e: &Entry, q: &Query, folder: &str) -> bool {
     let relative = e.relative.to_lowercase();
-    let (folder, name) = relative.rsplit_once('/').unwrap_or(("", &relative));
+    let name = relative.rsplit('/').next().unwrap_or_default();
     q.name.iter().all(|w| name.contains(&w.to_lowercase()))
         && (q.extensions.is_empty() || q.extensions.contains(&extension(&e.path)))
-        && q.folder.as_ref().is_none_or(|f| folder.contains(&f.to_lowercase()))
+        && q.folder
+            .as_ref()
+            .is_none_or(|f| folder.contains(&f.replace('\\', "/").to_lowercase()))
         && q.min_size.is_none_or(|s| e.size >= s)
         && q.max_size.is_none_or(|s| e.size <= s)
         && q.modified_after.is_none_or(|t| e.modified >= t)
@@ -138,7 +148,7 @@ fn matches(e: &Entry, q: &Query) -> bool {
 /// The files that fit, newest first unless asked for the largest.
 pub fn search(access: &Access, q: &Query, stop: &dyn Fn() -> bool) -> Found {
     let mut found = scan(access, stop);
-    found.entries.retain(|e| matches(e, q));
+    found.entries.retain(|e| matches(e, q, &folder_of(access, e)));
     if q.largest_first {
         found.entries.sort_by_key(|e| std::cmp::Reverse(e.size));
     } else {

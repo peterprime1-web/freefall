@@ -11,6 +11,9 @@ const MAX_FILE: u64 = 25 * 1024 * 1024;
 /// The most one part of an Office file may expand to.
 const MAX_PART: u64 = 20 * 1024 * 1024;
 const LINES_PER_SECTION: usize = 40;
+/// The most text taken from one document.
+const MAX_TEXT: usize = 4 * 1024 * 1024;
+const TOO_MUCH: &str = "The document holds too much text to read safely.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -47,11 +50,73 @@ pub fn extract(path: &Path) -> Result<Vec<Section>, String> {
         "xlsx" => xlsx(&bytes)?,
         _ => plain(&text(&bytes)),
     };
-    let sections: Vec<Section> = sections.into_iter().filter(|s| !s.text.trim().is_empty()).collect();
+    let mut total = 0;
+    for section in &sections {
+        total += section.text.len();
+        if total > MAX_TEXT {
+            return Err(TOO_MUCH.into());
+        }
+    }
+    let sections: Vec<Section> = sections
+        .into_iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .map(|s| Section {
+            text: redact(&s.text),
+            label: s.label,
+        })
+        .collect();
     if sections.is_empty() {
         return Err("No readable text. It may be empty or a scan; Primus has no text recognition yet.".into());
     }
     Ok(sections)
+}
+
+/// Takes out keys and passwords written inside ordinary documents, so they
+/// are not sent to the model.
+fn redact(text: &str) -> String {
+    const PREFIXES: &[&str] = &["AIza", "AKIA", "ghp_", "gho_", "github_pat_", "sk-", "xoxb-", "xoxp-"];
+    const REMOVED: &str = "[removed: looks like a key or password]";
+    let mut in_key = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_key = true;
+            out.push(REMOVED.to_string());
+        }
+        if in_key {
+            in_key = !(line.contains("-----END") && line.contains("PRIVATE KEY"));
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let labelled = [
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "api key",
+            "client_secret",
+            "secret_key",
+        ]
+        .iter()
+        .find_map(|word| lower.find(word).map(|at| at + word.len()))
+        .filter(|after| {
+            lower[*after..]
+                .trim_start_matches(['"', '\'', ' '])
+                .starts_with([':', '='])
+        });
+        if let Some(after) = labelled {
+            out.push(format!("{} {REMOVED}", &line[..after]));
+            continue;
+        }
+        let mut clean = line.to_string();
+        for word in line.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c))) {
+            if word.len() >= 20 && PREFIXES.iter().any(|p| word.starts_with(p)) {
+                clean = clean.replace(word, REMOVED);
+            }
+        }
+        out.push(clean);
+    }
+    out.join("\n")
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -267,6 +332,9 @@ fn pptx(bytes: &[u8]) -> Result<Vec<Section>, String> {
             label: format!("slide {n}"),
             text,
         });
+        if sections.iter().map(|s| s.text.len()).sum::<usize>() > MAX_TEXT {
+            return Err(TOO_MUCH.into());
+        }
     }
     Ok(sections)
 }
@@ -294,6 +362,8 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>, String> {
         })
         .collect();
     let mut sections = Vec::new();
+    // A shared string can be referenced by any number of cells.
+    let mut total = 0;
     for (i, name) in names.iter().enumerate() {
         let Some(xml) = part(&mut zip, &format!("xl/worksheets/sheet{}.xml", i + 1)) else {
             continue;
@@ -313,7 +383,14 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>, String> {
                 Token::Open("v" | "t", _, empty) => in_value = !empty,
                 Token::Close("v" | "t") => in_value = false,
                 Token::Text(t) if in_value => match (kind, t.parse::<usize>()) {
-                    ("s", Ok(n)) => cell.push_str(shared.get(n).map_or("", String::as_str)),
+                    ("s", Ok(n)) => {
+                        let value = shared.get(n).map_or("", String::as_str);
+                        total += value.len();
+                        if total > MAX_TEXT {
+                            return Err(TOO_MUCH.into());
+                        }
+                        cell.push_str(value);
+                    }
                     _ => cell.push_str(&unescape(t)),
                 },
                 Token::Close("c") => {
@@ -397,6 +474,20 @@ mod tests {
         assert!(extract(&t.file("empty.txt", "  ")).is_err());
         assert!(extract(&t.file("damaged.pdf", "%PDF-1.4 nonsense")).is_err());
         assert!(extract(&t.file("damaged.docx", "no")).is_err());
+    }
+
+    #[test]
+    fn keys_inside_documents_are_removed() {
+        let t = Temp::new();
+        let body = "notes\nPassword: hunter22\nkey AIzaSyA1234567890abcdefghij ok\n-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\nend";
+        let read = extract(&t.file("n.txt", body)).expect("read")[0].text.clone();
+        for gone in ["hunter22", "AIzaSy", "MIIB"] {
+            assert!(!read.contains(gone), "{read}");
+        }
+        assert!(
+            read.contains("notes") && read.contains("ok") && read.ends_with("end"),
+            "{read}"
+        );
     }
 
     #[test]

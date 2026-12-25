@@ -10,7 +10,7 @@ use std::{
     collections::HashSet,
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub const MAX_OPS: usize = 200;
@@ -81,6 +81,16 @@ pub fn validate(ops: Vec<Op>, access: &Access) -> Result<Vec<Op>, String> {
     for op in ops {
         let source = |p: &Path, taken: &mut HashSet<PathBuf>| -> Result<PathBuf, String> {
             let real = access.check(p)?;
+            // Windows drops these endings and could act on a different file.
+            if real
+                .components()
+                .any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().ends_with(['.', ' '])))
+            {
+                return Err(format!(
+                    "{} has a name ending in a dot or space; Primus leaves it alone.",
+                    display(p)
+                ));
+            }
             let meta = fs::symlink_metadata(p).map_err(|_| format!("{} no longer exists.", display(p)))?;
             if meta.file_type().is_symlink() {
                 return Err(format!("{} is a link; Primus leaves links alone.", display(p)));
@@ -167,22 +177,17 @@ fn copy_new(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 fn move_one(from: &Path, to: &Path) -> Result<(), String> {
+    // Renaming would replace an existing file, so look first.
     if exists(to) {
         return Err(format!("{} already exists.", display(to)));
     }
-    if fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    // Another drive: copy, compare, and only then remove the original.
-    if !from.is_file() {
-        return Err(format!("Could not move {}.", display(from)));
-    }
-    copy_new(from, to)?;
-    fs::remove_file(from).map_err(|_| {
-        format!(
-            "{} was copied, but the original is in use and was left in place.",
-            display(from)
-        )
+    fs::rename(from, to).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::CrossesDevices {
+            // Moving across drives means deleting the original for good.
+            format!("{} is on another drive. Ask me to copy it instead.", display(from))
+        } else {
+            format!("Could not move {}. It may be open in another app.", display(from))
+        }
     })
 }
 
@@ -305,12 +310,22 @@ fn save(journal: &Path, batches: &[Value]) -> Result<(), String> {
 }
 
 /// Reverses the latest batch as far as is safe. Anything changed since is left
-/// alone and reported.
-pub fn undo(journal: &Path, access: &Access, trash: &dyn Trash) -> Result<Vec<String>, String> {
+/// alone and reported. What failed or was not reached stays on record.
+pub fn undo(
+    journal: &Path,
+    access: &Access,
+    trash: &dyn Trash,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<String>, String> {
     let mut batches = history(journal);
-    let batch = batches.pop().ok_or("There is nothing to undo.")?;
+    let mut batch = batches.pop().ok_or("There is nothing to undo.")?;
     let mut report = Vec::new();
+    let mut remaining = Vec::new();
     for entry in batch["entries"].as_array().into_iter().flatten().rev() {
+        if stop() {
+            remaining.push(entry.clone());
+            continue;
+        }
         let kind = entry["kind"].as_str().unwrap_or_default();
         let to = PathBuf::from(entry["to"].as_str().unwrap_or_default());
         if kind == "recycled" {
@@ -319,35 +334,51 @@ pub fn undo(journal: &Path, access: &Access, trash: &dyn Trash) -> Result<Vec<St
         }
         if access.check(&to).is_err() {
             report.push(format!("Left {}: its folder is no longer allowed.", display(&to)));
+            remaining.push(entry.clone());
             continue;
         }
         let unchanged = fs::metadata(&to).is_ok_and(|m| {
             m.len() == entry["size"].as_u64().unwrap_or_default()
                 && seconds(m.modified()) == entry["modified"].as_i64().unwrap_or_default()
         });
-        let line = match kind {
+        let outcome = match kind {
             "folder" => match fs::remove_dir(&to) {
-                Ok(()) => format!("Removed empty folder {}", display(&to)),
-                Err(_) => format!("Left folder {}: it is not empty.", display(&to)),
+                Ok(()) => Ok(format!("Removed empty folder {}", display(&to))),
+                Err(_) if remaining.is_empty() => Ok(format!("Left folder {}: it is not empty.", display(&to))),
+                Err(_) => Err(format!("Left folder {} for now.", display(&to))),
             },
-            "file" if unchanged => match trash.recycle(&to) {
-                Ok(()) => format!("Sent the new file {} to the Recycle Bin", display(&to)),
-                Err(e) => format!("Left {}: {e}", display(&to)),
-            },
+            "file" if unchanged => trash
+                .recycle(&to)
+                .map(|()| format!("Sent the new file {} to the Recycle Bin", display(&to)))
+                .map_err(|e| format!("Left {}: {e}", display(&to))),
             "move" => {
                 let from = PathBuf::from(entry["from"].as_str().unwrap_or_default());
-                if access.check(&from).is_err() || !exists(&to) {
-                    format!("Could not move {} back.", display(&to))
-                } else {
-                    match move_one(&to, &from) {
-                        Ok(()) => format!("Moved back to {}", display(&from)),
-                        Err(e) => format!("Left {}: {e}", display(&to)),
-                    }
-                }
+                access
+                    .check(&from)
+                    .and_then(|_| {
+                        if let Some(parent) = from.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        move_one(&to, &from)
+                    })
+                    .map(|()| format!("Moved back to {}", display(&from)))
+                    .map_err(|e| format!("Left {}: {e}", display(&to)))
             }
-            _ => format!("Left {}: it changed since Primus made it.", display(&to)),
+            _ => Ok(format!("Left {}: it changed since Primus made it.", display(&to))),
         };
-        report.push(line);
+        match outcome {
+            Ok(line) => report.push(line),
+            Err(line) => {
+                report.push(line);
+                remaining.push(entry.clone());
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        remaining.reverse();
+        batch["entries"] = Value::Array(remaining);
+        batches.push(batch);
+        report.push("Some changes remain. Ask me to undo again once the problem is cleared.".into());
     }
     save(journal, &batches)?;
     Ok(report)
@@ -395,11 +426,11 @@ pub(crate) mod tests {
             Some("alpha")
         );
         assert!(!a.exists());
-        undo(&journal, &t.access(), &trash).expect("undo");
+        undo(&journal, &t.access(), &trash, &|| false).expect("undo");
         assert_eq!(fs::read_to_string(&a).ok().as_deref(), Some("alpha"));
         assert!(!t.0.join("Research").exists() && !t.0.join("new.md").exists());
         assert!(!t.0.join("b copy.txt").exists() && b.exists());
-        assert!(undo(&journal, &t.access(), &trash).is_err());
+        assert!(undo(&journal, &t.access(), &trash, &|| false).is_err());
     }
 
     #[test]
@@ -444,7 +475,7 @@ pub(crate) mod tests {
         let report = execute(&ops, &FakeTrash::default(), &journal, 1, &stop);
         assert_eq!(report.done.len(), 1);
         assert!(report.stopped.is_some() && t.0.join("2").exists());
-        undo(&journal, &t.access(), &FakeTrash::default()).expect("undo");
+        undo(&journal, &t.access(), &FakeTrash::default(), &|| false).expect("undo");
         assert!(t.0.join("1").exists() && !t.0.join("moved1").exists());
     }
 
@@ -457,8 +488,25 @@ pub(crate) mod tests {
         execute(&ops, &FakeTrash::default(), &journal, 1, &|| false);
         fs::write(t.0.join("n.txt"), "my own words").expect("edit");
         let trash = FakeTrash::default();
-        undo(&journal, &t.access(), &trash).expect("undo");
+        undo(&journal, &t.access(), &trash, &|| false).expect("undo");
         assert!(t.0.join("n.txt").exists() && trash.0.borrow().is_empty());
         assert!(risk(&Op::Recycle(t.0.clone())) > risk(&Op::Move(t.0.clone(), t.0.clone())));
+    }
+
+    #[test]
+    fn an_undo_that_fails_can_be_tried_again() {
+        let t = Temp::new();
+        let store = Temp::new();
+        let journal = store.0.join("history.json");
+        let a = t.file("a", "a");
+        let ops = validate(vec![Op::Move(a.clone(), t.0.join("b"))], &t.access()).expect("valid");
+        execute(&ops, &FakeTrash::default(), &journal, 1, &|| false);
+        // Something else now has the old name.
+        t.file("a", "other");
+        undo(&journal, &t.access(), &FakeTrash::default(), &|| false).expect("undo");
+        assert_eq!(history(&journal).len(), 1);
+        fs::remove_file(&a).expect("remove");
+        undo(&journal, &t.access(), &FakeTrash::default(), &|| false).expect("undo");
+        assert!(a.exists() && history(&journal).is_empty());
     }
 }

@@ -9,7 +9,8 @@ use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortc
 use crate::file_host::{self, FileHost, Note, RecycleBin};
 use crate::files::{
     access::{self, Access},
-    assistant::Session,
+    assistant::{Memory, Session},
+    plan,
 };
 use crate::floating::{self, SystemKeys};
 use crate::launcher;
@@ -109,7 +110,8 @@ enum Reply {
         model: String,
         key: String,
         turns: Vec<(String, String)>,
-        previous: Vec<PathBuf>,
+        memory: Memory,
+        changed: bool,
         result: Result<Option<String>, String>,
     },
     ComputerFinished(u64, u64, Result<String, String>),
@@ -160,8 +162,8 @@ struct App {
     pending_computer: Option<PendingComputer>,
     pending_plan: Option<PendingPlan>,
     control_executing: bool,
-    /// Files listed by the last file request, for "them" in the next.
-    files_previous: Vec<PathBuf>,
+    /// What the last file request left for the next, as "them".
+    files_memory: Memory,
     shortcut: Shortcut,
     /// Why the shortcut is not working, shown in Settings.
     shortcut_error: Option<String>,
@@ -198,6 +200,9 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     // Never dropped: releasing web view objects while the thread is torn down
     // can hang the process, which then blocks the next launch.
+    /// Files were listed, or a question asked, in this conversation.
+    static FILES_OPEN: Cell<bool> = const { Cell::new(false) };
+    static FILES_ASKED: Cell<bool> = const { Cell::new(false) };
     static UI: OnceCell<ManuallyDrop<Ui>> = const { OnceCell::new() };
     static APPROVING: Cell<bool> = const { Cell::new(false) };
     static CONTROL_APPROVING: Cell<bool> = const { Cell::new(false) };
@@ -323,9 +328,17 @@ impl Host for Windows {
         settings.model = Some(model.into());
         save_settings(&settings)
     }
-    fn has_folders(&self) -> bool {
-        !allowed_folders().roots().is_empty()
+    fn wants_files(&self, text: &str) -> bool {
+        (plan::file_request(text) || (FILES_OPEN.get() && plan::follow_up(text)) || FILES_ASKED.get())
+            && !allowed_folders().roots().is_empty()
     }
+}
+
+/// "Them" never carries over to another conversation or folder list.
+fn forget_files(app: &mut App) {
+    app.files_memory = Memory::default();
+    FILES_OPEN.set(false);
+    FILES_ASKED.set(false);
 }
 
 fn folders_file() -> Option<PathBuf> {
@@ -377,9 +390,10 @@ fn run_files(
     let tx = app.tx.clone();
     let epoch = app.capture_epoch.clone();
     let token = epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let mut previous = app.files_previous.clone();
+    let mut memory = app.files_memory.clone();
     let worker_tx = tx.clone();
     let launched = thread::Builder::new().name("primus-files".into()).spawn(move || {
+        let mut changed = false;
         let result = (|| {
             // COM, for the Recycle Bin.
             crate::win::init()?;
@@ -403,16 +417,19 @@ fn run_files(
             let now = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64);
-            Session {
+            let mut session = Session {
                 access: &access,
                 host: &host,
                 trash: &RecycleBin,
                 journal: &dir.join("file-history.json"),
                 now,
                 offset: file_host::utc_offset(),
-                previous: &mut previous,
-            }
-            .run(&instruction)
+                memory: &mut memory,
+                changed: false,
+            };
+            let result = session.run(&instruction);
+            changed = session.changed;
+            result
         })();
         let _ = worker_tx.send(Reply::FilesDone {
             generation,
@@ -420,7 +437,8 @@ fn run_files(
             model,
             key,
             turns,
-            previous,
+            memory,
+            changed,
             result,
         });
         wake();
@@ -1370,13 +1388,23 @@ fn drain(app: &mut App, hwnd: HWND) {
                 model,
                 key,
                 turns,
-                previous,
+                memory,
+                changed,
                 result,
             } => {
                 if token != app.capture_epoch.load(Ordering::SeqCst) {
+                    // Stopped, but what already happened must still be told.
+                    if let Ok(Some(text)) = result
+                        && changed
+                    {
+                        let actions = app.chat.report(&format!("Stopped part way. {text}"), &app.host);
+                        perform(app, hwnd, actions);
+                    }
                     continue;
                 }
-                app.files_previous = previous;
+                FILES_OPEN.set(!memory.files.is_empty());
+                FILES_ASKED.set(memory.question.is_some());
+                app.files_memory = memory;
                 match result {
                     Ok(None) => {
                         generate_request(app.tx.clone(), hwnd, generation, model, key, turns, None, None);
@@ -2260,6 +2288,10 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
     if matches!(kind, "send" | "computer") && launched(hwnd, text, from_prompt) {
         return;
     }
+    // The floating prompt starts a new conversation each time.
+    if matches!(kind, "new" | "open" | "delete") || (kind == "send" && from_prompt) {
+        with_app(forget_files);
+    }
     match kind {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
         "inspect" if !text.is_empty() => return ask(hwnd, text, true, from_prompt),
@@ -2324,7 +2356,7 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
                     &serde_json::json!({"type":"notice","text":"Could not save the folder list."}),
                 );
             }
-            app.files_previous.clear();
+            forget_files(app);
             emit(app, &folder_list());
         }),
         "cancel" if from_prompt => dismiss_prompt(hwnd),
@@ -2745,7 +2777,7 @@ fn start() -> Result<(), String> {
                 pending_computer: None,
                 pending_plan: None,
                 control_executing: false,
-                files_previous: Vec::new(),
+                files_memory: Memory::default(),
                 shortcut,
                 shortcut_error: shortcut_error.clone(),
                 paused: false,
