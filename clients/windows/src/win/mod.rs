@@ -3,9 +3,11 @@
 
 pub mod ax;
 pub mod capture;
+pub mod clipboard;
 pub mod input;
 pub mod jpeg;
 pub mod monitor;
+pub mod ocr;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;

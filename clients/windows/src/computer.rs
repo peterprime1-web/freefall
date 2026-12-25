@@ -34,6 +34,10 @@ pub fn blocked_app(image: &str) -> bool {
     BLOCKED.contains(&stem(image).as_str())
 }
 
+pub fn browser_app(image: &str) -> bool {
+    ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"].contains(&stem(image).as_str())
+}
+
 /// Model replies often arrive inside a Markdown code fence.
 fn json(raw: &str) -> Option<Value> {
     let start = raw.find('{')?;
@@ -370,6 +374,60 @@ fn consequential(e: &AxElement) -> bool {
     .any(|word| label.split(|c: char| !c.is_alphanumeric()).any(|part| part == *word))
 }
 
+/// Whether `all` holds `typed`, ignoring what editors change as you type:
+/// line breaks and spacing, capitals, curly quotes and long dashes.
+pub fn holds_typed(all: &str, typed: &str) -> bool {
+    let plain = |s: &str| {
+        let mut out: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| match c {
+                '\u{2018}' | '\u{2019}' => '\'',
+                '\u{201c}' | '\u{201d}' => '"',
+                '\u{2013}' | '\u{2014}' => '-',
+                c => c,
+            })
+            .flat_map(char::to_lowercase)
+            .collect();
+        while out.contains("--") {
+            out = out.replace("--", "-");
+        }
+        out
+    };
+    plain(all).contains(&plain(typed))
+}
+
+/// Says where typing is possible, so the retry can pick the right control and
+/// the user can see what Primus found.
+fn cannot_type(role: &str, elements: &[AxElement]) -> String {
+    let places: Vec<String> = elements
+        .iter()
+        .filter(|e| matches!(e.role.as_str(), "field" | "combobox" | "document") && e.enabled != Some(false))
+        .filter_map(|e| {
+            let name = e.title.as_deref().or(e.label.as_deref()).or(e.id.as_deref())?;
+            Some(format!("element {} ({} {name:?})", e.n?, e.role))
+        })
+        // Documents first: that is where writing belongs.
+        .fold(Vec::new(), |mut all, place| {
+            if place.contains("(document ") {
+                all.insert(0, place);
+            } else {
+                all.push(place);
+            }
+            all
+        });
+    if places.is_empty() {
+        format!(
+            "Primus cannot type into a {role}, and found no text field or document in this window. Open a blank document or click inside the page, then ask again."
+        )
+    } else {
+        places.into_iter().take(5).fold(
+            format!("Primus cannot type into a {role}. Typing works only on:"),
+            |m, p| m + " " + &p + ";",
+        )
+    }
+}
+
 /// Reject arbitrary or malformed model output. Element references are valid
 /// only when they identify exactly one item in the inspected target table.
 pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
@@ -412,7 +470,7 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
                 StepAction::Press
             }
             "focus" if matches!(target.role.as_str(), "field" | "combobox" | "document") => StepAction::Focus,
-            "type" if matches!(target.role.as_str(), "field" | "combobox") => {
+            "type" if matches!(target.role.as_str(), "field" | "combobox" | "document") => {
                 StepAction::Type(text(row, "text", MAX_TYPE_CHARS)?)
             }
             "scroll" if matches!(target.role.as_str(), "document" | "group" | "text" | "row") => {
@@ -444,6 +502,7 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
                     .ok_or("computer plan requested a keyboard key outside the allowlist")?;
                 StepAction::Key(key.1)
             }
+            "type" => return Err(cannot_type(&target.role, elements)),
             _ => {
                 return Err(format!(
                     "computer plan requested unsupported action {action_name:?} for {}",
@@ -600,6 +659,44 @@ pub fn find_revalidated_element(original: &AxElement, current: &[AxElement]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_into_a_label_names_the_document_instead() {
+        let elements: Vec<AxElement> = serde_json::from_value(serde_json::json!([
+            {"n": 1, "role": "field", "title": "Search", "x": 0, "y": 0, "w": 10, "h": 10},
+            {"n": 2, "role": "document", "title": "Page 1", "x": 0, "y": 20, "w": 10, "h": 10},
+            {"n": 3, "role": "text", "title": "Letter", "x": 0, "y": 40, "w": 10, "h": 10}
+        ]))
+        .unwrap();
+        let raw = r#"{"summary":"s","steps":[{"element":3,"action":"type","text":"Dear Sir","reason":"r"}] }"#;
+        let error = parse_plan(raw, &elements).unwrap_err();
+        assert!(
+            error.find("element 2").unwrap() < error.find("element 1").unwrap(),
+            "{error}"
+        );
+        let none = parse_plan(raw, &elements[2..]).unwrap_err();
+        assert!(none.contains("no text field or document"), "{none}");
+    }
+
+    #[test]
+    fn autocorrected_text_still_counts_as_typed() {
+        assert!(holds_typed(
+            "Dear Sir,\rI\u{2019}m away \u{2014} sorry.",
+            "dear sir,\nI'm away -- sorry."
+        ));
+        assert!(!holds_typed("Dear Sir", "Dear Sir, I am away"));
+    }
+
+    #[test]
+    fn a_document_such_as_the_notepad_editor_takes_text() {
+        let elements: Vec<AxElement> = serde_json::from_value(serde_json::json!([
+            {"n": 1, "role": "document", "title": "Text editor", "x": 0, "y": 0, "w": 100, "h": 100}
+        ]))
+        .unwrap();
+        let raw = r#"{"summary":"Write","steps":[{"element":1,"action":"type","text":"Once","reason":"story"}]}"#;
+        let plan = parse_plan(raw, &elements).unwrap();
+        assert_eq!(plan.steps[0].action, StepAction::Type("Once".into()));
+    }
 
     fn el(n: u32, role: &str, title: &str) -> AxElement {
         AxElement {

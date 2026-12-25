@@ -232,6 +232,19 @@ impl WinAx {
         Ok(())
     }
 
+    /// All the text in a document control.
+    pub fn document_text(&self, target: TargetBinding, element: &AxElement) -> Result<String, String> {
+        let live = self.live(target, element)?;
+        // SAFETY: TextPattern calls on a live, non-password element.
+        unsafe {
+            live.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .and_then(|p| p.DocumentRange())
+                .and_then(|r| r.GetText(-1))
+        }
+        .map(|t| t.to_string())
+        .map_err(err("read text"))
+    }
+
     /// Selects `text` inside the control and reads the selection back.
     pub fn select_text(&self, target: TargetBinding, element: &AxElement, text: &str) -> Result<(), String> {
         let live = self.live(target, element)?;

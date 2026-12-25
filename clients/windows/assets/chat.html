@@ -368,7 +368,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     const seconds = Number(desktop.authorizationRemaining || 0);
     $("s-auth-status").textContent = seconds > 0 ? `Temporary authorization active: ${Math.ceil(seconds / 60)} minute(s) remaining. Captures occur only after you ask.` : "No temporary authorization. Primus asks before each capture.";
     const control = Boolean(desktop.controlActive);
-    $("s-control-status").textContent = control ? `Control permission active for this task${desktop.controlTarget ? ` in ${desktop.controlTarget}` : ""}.` : "No computer-control permission is active.";
+    $("s-control-status").textContent = desktop.controlRemaining ? `Computer tasks approved for ${Math.ceil(desktop.controlRemaining / 60)} more minute(s).` : control ? `Control permission active for this task${desktop.controlTarget ? ` in ${desktop.controlTarget}` : ""}.` : "No computer-control permission is active.";
     $("s-control-revoke").hidden = !control;
   }
   function send() {

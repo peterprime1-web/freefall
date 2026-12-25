@@ -236,7 +236,7 @@ impl Session<'_> {
             if !docs::supported(&e.path) || self.access.check(&e.path).is_err() {
                 continue;
             }
-            match docs::extract(&e.path) {
+            match docs::extract_with_ocr(&e.path) {
                 Ok(sections) => read.push((e.relative.clone(), sections)),
                 Err(error) => skipped.push(format!("{}: {error}", e.relative)),
             }

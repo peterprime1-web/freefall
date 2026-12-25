@@ -364,8 +364,9 @@ the PDF I downloaded yesterday", "summarise my biology notes", "find duplicate
 files", "organise these files by year and type", "create a spreadsheet of these
 expenses" or "undo the last file change".
 
-- Reads PDF, DOCX, PPTX, XLSX, CSV, text, Markdown and code. No text
-  recognition yet, so scans and images cannot be read.
+- Reads PDF, DOCX, PPTX, XLSX, CSV, text, Markdown and code. Pictures and
+  scanned PDFs (first 20 pages) are read with Windows' own text recognition, on
+  this computer. Searching inside files does not include them.
 - Creates TXT, Markdown, DOCX, XLSX, PPTX, CSV and PDF. A changed version of a
   document is a new file; the original's formatting is not carried over.
 - Nothing is overwritten. Moving, renaming, copying and deleting ask first.

@@ -64,7 +64,7 @@ pub fn parse(text: &str) -> Option<Request> {
     }
     said.retain(|w| !["the", "app", "application", "program", "please", "for", "me", "my"].contains(&w.as_str()));
     // Longer or compound sentences are tasks, not a launch.
-    if said.is_empty() || said.len() > 4 || said.iter().any(|w| ["and", "then", "in", "on"].contains(&w.as_str())) {
+    if said.is_empty() || said.len() > 6 || said.iter().any(|w| ["and", "then", "in", "on"].contains(&w.as_str())) {
         return None;
     }
     let name = said.join(" ");
@@ -74,6 +74,94 @@ pub fn parse(text: &str) -> Option<Request> {
         "switch" => Some(Request::Switch(name)),
         _ => None,
     }
+}
+
+/// "open Notepad and write a story": the app to open, then what to do in it.
+pub fn parse_chain(text: &str) -> Option<(String, String)> {
+    let said: Vec<&str> = text.split_whitespace().collect();
+    let plain: Vec<String> = said.iter().map(|w| words(w).join(" ")).collect();
+    let mut at = plain
+        .iter()
+        .position(|w| !["please", "can", "could", "you", "hey", "primus"].contains(&w.as_str()))?;
+    if !["open", "launch", "start"].contains(&plain[at].as_str()) {
+        return None;
+    }
+    at += 1;
+    let join = (at..plain.len()).find(|i| plain[*i] == "and" || plain[*i] == "then")?;
+    let mut rest = join + 1;
+    if plain.get(rest).is_some_and(|w| w == "then") {
+        rest += 1;
+    }
+    let app: Vec<&str> = plain[at..join]
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !["the", "app", "application", "program", "up", "my"].contains(w))
+        .collect();
+    let task = said.get(rest..)?.join(" ");
+    if app.is_empty() || app.len() > 6 || task.is_empty() {
+        return None;
+    }
+    Some((app.join(" "), task))
+}
+
+/// "a new Microsoft Word document" means Word, with a blank page.
+pub fn blank_word(name: &str) -> bool {
+    let said = words(name);
+    said.iter().any(|w| w == "word")
+        && said.iter().all(|w| {
+            [
+                "a",
+                "an",
+                "new",
+                "blank",
+                "empty",
+                "microsoft",
+                "ms",
+                "word",
+                "document",
+                "doc",
+                "file",
+            ]
+            .contains(&w.as_str())
+        })
+        && said
+            .iter()
+            .any(|w| ["new", "blank", "empty", "document", "doc", "file"].contains(&w.as_str()))
+}
+
+/// The name Windows is likely to list the app under.
+pub fn app_name(name: &str) -> String {
+    if blank_word(name) || ["microsoft word", "ms word"].contains(&name) {
+        "word".into()
+    } else {
+        name.into()
+    }
+}
+
+/// Whether a message the phrases above missed is worth asking the model about.
+pub fn may_be_action(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "open", "launch", "start", "run", "fire", "pull", "bring", "load", "create", "make", "new", "write", "type",
+    ];
+    words(text).iter().any(|w| VERBS.contains(&w.as_str()))
+}
+
+pub fn route_prompt(text: &str, names: &[String]) -> String {
+    format!(
+        "Decide whether this message to a Windows assistant asks it to open an installed app, possibly to do something in it.\nMessage: {text}\nInstalled apps: {}\nReturn ONLY JSON {{\"app\":string|null,\"task\":string,\"blank_document\":boolean}}. \"app\" is copied exactly from the list. \"task\" is what to do once it is open, or empty if only opening was asked. \"blank_document\" is true only for Word when a new or empty document is wanted. Use a null app for questions, chat, writing that should be answered in this window, or when unsure.",
+        serde_json::json!(names)
+    )
+}
+
+/// The app (as an index into `names`), the task and whether to start blank.
+pub fn parse_route(raw: &str, names: &[String]) -> Option<(usize, String, bool)> {
+    let json = raw.get(raw.find('{')?..=raw.rfind('}')?)?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let app = value["app"].as_str()?;
+    let index = names.iter().position(|n| n == app)?;
+    let task = value["task"].as_str().unwrap_or_default().trim().to_string();
+    let blank = value["blank_document"].as_bool() == Some(true) && app.eq_ignore_ascii_case("word");
+    Some((index, task, blank))
 }
 
 fn covers(query: &[String], name: &[String]) -> bool {
@@ -149,6 +237,40 @@ mod tests {
         ] {
             assert_eq!(parse(task), None, "{task}");
         }
+    }
+
+    #[test]
+    fn open_and_do_is_split_into_app_and_task() {
+        assert_eq!(
+            parse_chain("Open Notepad and write a short story"),
+            Some(("notepad".into(), "write a short story".into()))
+        );
+        assert_eq!(
+            parse_chain("can you open the calculator, then add 2 and 3"),
+            Some(("calculator".into(), "add 2 and 3".into()))
+        );
+        assert_eq!(parse_chain("open Notepad"), None);
+        assert_eq!(parse_chain("write a story and save it"), None);
+    }
+
+    #[test]
+    fn a_word_document_means_word_with_a_blank_page() {
+        let (name, task) = parse_chain("open a new Microsoft Word document and write a poem").unwrap();
+        assert!(blank_word(&name));
+        assert_eq!((app_name(&name).as_str(), task.as_str()), ("word", "write a poem"));
+        assert!(!blank_word("word"));
+        assert!(!blank_word("wordpad"));
+    }
+
+    #[test]
+    fn the_model_can_only_pick_an_installed_app() {
+        let names = vec!["Word".to_string(), "Notepad".to_string()];
+        let raw = "```json\n{\"app\":\"Word\",\"task\":\"write a letter\",\"blank_document\":true}\n```";
+        assert_eq!(parse_route(raw, &names), Some((0, "write a letter".into(), true)));
+        assert_eq!(parse_route(r#"{"app":"Evil","task":""}"#, &names), None);
+        assert_eq!(parse_route(r#"{"app":null,"task":""}"#, &names), None);
+        assert!(may_be_action("I need you to fire up Word"));
+        assert!(!may_be_action("what is the capital of France"));
     }
 
     #[test]

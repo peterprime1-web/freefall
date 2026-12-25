@@ -248,7 +248,7 @@ pub(crate) mod tests {
         access.add(&t.0.join("School"), None).expect("child");
         access.add(&t.0, None).expect("parent");
         access.add(&t.0.join("School"), None).expect("again");
-        assert_eq!(access.roots(), [t.0.clone()]);
+        assert_eq!(access.roots(), std::slice::from_ref(&t.0));
     }
 
     #[test]

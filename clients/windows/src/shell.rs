@@ -65,7 +65,14 @@ const WM_INSPECT: u32 = WM_APP + 4;
 const WM_SHOW_MAIN: u32 = WM_APP + 5;
 const WM_COMPUTER: u32 = WM_APP + 6;
 const WM_APPROVE_PLAN: u32 = WM_APP + 7;
-const WM_ADD_FOLDER: u32 = WM_APP + 8;
+const WM_CHAIN: u32 = WM_APP + 8;
+const WM_ROUTE: u32 = WM_APP + 9;
+/// A request the model is reading: `(message, reply, from_prompt)`.
+static ROUTE: std::sync::Mutex<Option<(serde_json::Value, String, bool)>> = std::sync::Mutex::new(None);
+const CONTROL_TIMER: usize = 4;
+/// The task waiting for its app to open: `(task, window, from_prompt)`.
+static CHAIN: std::sync::Mutex<Option<(String, Option<isize>, bool)>> = std::sync::Mutex::new(None);
+const WM_ADD_FOLDER: u32 = WM_APP + 10;
 const ERROR_TIMER: usize = 2;
 const AUTH_TIMER: usize = 3;
 const PROMPT_SIZE: (i32, i32) = (420, 230);
@@ -157,6 +164,8 @@ struct App {
     settings: Settings,
     screen_permission: ScreenPermission,
     control_permission: ControlPermission,
+    /// Timed approval for computer tasks, held in memory only.
+    control_grant: ScreenPermission,
     control_awaiting: bool,
     control_target_name: Option<String>,
     pending_computer: Option<PendingComputer>,
@@ -701,7 +710,7 @@ fn computer_prompt(instruction: &str, title: &str, elements: &[freefall_client_c
     let table = serde_json::to_string(elements).unwrap_or_else(|_| "[]".into());
     format!(
         "You are Primus, preparing a Windows computer task. User instruction: {instruction}\nTarget application: {title}\nAccessible controls, numbered exactly as shown: {table}\n\
-Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"select\"|\"scroll\"|\"key\"|\"shortcut\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"keys\":\"ctrl+a\"|\"ctrl+c\"|\"ctrl+x\"|\"ctrl+v\"|\"ctrl+z\"|\"ctrl+y\"|\"ctrl+f\"|\"ctrl+t\"|\"ctrl+n\"|\"ctrl+l\"|\"ctrl+s\"|\"ctrl+w\"|\"shift+tab\", optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}],\"more\":boolean}}. \"select\" highlights the exact \"text\" inside a control. \"type\" always appends and never replaces a selection. Shortcuts apply only to fields, comboboxes and documents. Set \"more\" to true only if further steps are needed after these, for example inside a dialog they open. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
+Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"select\"|\"scroll\"|\"key\"|\"shortcut\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"keys\":\"ctrl+a\"|\"ctrl+c\"|\"ctrl+x\"|\"ctrl+v\"|\"ctrl+z\"|\"ctrl+y\"|\"ctrl+f\"|\"ctrl+t\"|\"ctrl+n\"|\"ctrl+l\"|\"ctrl+s\"|\"ctrl+w\"|\"shift+tab\", optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}],\"more\":boolean}}. \"select\" highlights the exact \"text\" inside a control. \"type\" works on fields, comboboxes and documents, always appends and never replaces a selection. When asked to write something, compose it yourself and put all of it in one type step of at most 900 characters. Shortcuts apply only to fields, comboboxes and documents. \"press\" works only on button, link, menuitem, tab, checkbox, radio and combobox roles. Never type into any other role. If there is no field or document to type into yet, only press the control that creates or opens one (such as Blank document or New) and set \"more\" to true. Set \"more\" to true only if further steps are needed after these, for example inside a dialog they open. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
     )
 }
 
@@ -815,6 +824,25 @@ fn ask_model(model: &str, key: &str, prompt: String) -> Result<String, String> {
     }
 }
 
+/// A plan that passes the checks. A rejected one is sent back once with the
+/// reason, so the model can correct it; the checks themselves stay the same.
+fn ask_plan(
+    model: &str,
+    key: &str,
+    prompt: String,
+    elements: &[freefall_client_core::protocol::AxElement],
+) -> Result<ComputerPlan, String> {
+    let raw = ask_model(model, key, prompt.clone())?;
+    let error = match computer::parse_plan(&raw, elements) {
+        Ok(plan) => return Ok(plan),
+        Err(error) => error,
+    };
+    let retry = format!(
+        "{prompt}\nYour previous reply was rejected: {error}. Reply again with a corrected plan that follows the rules for each control's role."
+    );
+    computer::parse_plan(&ask_model(model, key, retry)?, elements)
+}
+
 /// The open window the request names; see [`computer::pick_target`].
 fn find_computer_target(instruction: &str) -> Result<isize, String> {
     let apps: Vec<_> = computer_target_choices()
@@ -909,11 +937,16 @@ fn plan_computer(
                         why = format!("Primus could not find accessible controls in {}.", target.title);
                         continue;
                     }
-                    let raw = ask_model(&model, &key, computer_prompt(&instruction, &target.title, &elements))?;
+                    let plan = ask_plan(
+                        &model,
+                        &key,
+                        computer_prompt(&instruction, &target.title, &elements),
+                        &elements,
+                    )?;
                     if !capture_token_current(&epoch, token) {
                         return Err("Computer task canceled.".into());
                     }
-                    let plan = computer::parse_plan(&raw, &elements)?;
+
                     if plan.steps.is_empty() {
                         why = plan.summary;
                         continue;
@@ -1005,6 +1038,36 @@ fn run_step(
         StepAction::Focus => {
             ax.act(target, &current, &AxAction::Focus)?;
         }
+        // An editor such as Notepad's has no value to set: the text is pasted
+        // at its end, with the window in front.
+        StepAction::Type(text) if current.role == "document" => {
+            let image = crate::win::probe::image_path(target.pid).unwrap_or_default();
+            if computer::browser_app(&image) {
+                return Err("Primus does not type into a whole web page.".into());
+            }
+            // SAFETY: a stale window handle only makes this fail.
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            ax.focus_element(target, &current)?;
+            thread::sleep(Duration::from_millis(100));
+            ax.has_focus(target, &current)?;
+            if !live() {
+                return Err("Computer task stopped.".into());
+            }
+            let events = [
+                PlannedEvent::KeyDown { key: "ctrl".into() },
+                PlannedEvent::KeyDown { key: "end".into() },
+                PlannedEvent::KeyUp { key: "end".into() },
+                PlannedEvent::KeyUp { key: "ctrl".into() },
+                PlannedEvent::KeyDown { key: "ctrl".into() },
+                PlannedEvent::KeyDown { key: "v".into() },
+                PlannedEvent::KeyUp { key: "v".into() },
+                PlannedEvent::KeyUp { key: "ctrl".into() },
+            ];
+            // Pasted, not typed: see win::clipboard.
+            crate::win::clipboard::lend(text, || input.post(&events, Mode::Drive, Some(target)))?;
+        }
         StepAction::Type(text) => {
             ax.act(target, &current, &AxAction::Insert(text.clone()))?;
         }
@@ -1086,6 +1149,12 @@ fn run_step(
     }
     let (_, after) = read_computer_tree(ax, target, hwnd)?;
     let verified = match &step.action {
+        StepAction::Type(text) if current.role == "document" => {
+            // Read here only to check the result; it is not sent anywhere.
+            computer::find_revalidated_element(original, &after)
+                .and_then(|e| ax.document_text(target, &e))
+                .is_ok_and(|all| computer::holds_typed(&all, text))
+        }
         StepAction::Type(text) => computer::find_revalidated_element(original, &after)
             .is_ok_and(|e| e.value.as_deref().is_some_and(|v| v.contains(text.as_str()))),
         _ => before != after,
@@ -1171,6 +1240,17 @@ fn execute_computer_plan(
                     report.push(' ');
                     report.push_str(problem);
                 }
+                // Text that may be partly or wholly in place is never planned
+                // again: that writes it twice.
+                let typing_failed = problem.is_some()
+                    && plan
+                        .steps
+                        .get(verified + unchecked)
+                        .is_some_and(|s| matches!(s.action, StepAction::Type(_)));
+                if typing_failed {
+                    report.push_str(" Primus stopped so it does not type the text twice. Check the document.");
+                    return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
+                }
                 if problem.is_none() && !plan.more {
                     return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
                 }
@@ -1193,7 +1273,7 @@ fn execute_computer_plan(
                     }
                     let prompt = computer_prompt(&task.instruction, &now.title, &elements)
                         + &computer::continuation_note(&task.done);
-                    let plan = computer::parse_plan(&ask_model(&task.model, &task.key, prompt)?, &elements)?;
+                    let plan = ask_plan(&task.model, &task.key, prompt, &elements)?;
                     Ok((now.hwnd.0 as isize, elements, plan))
                 })();
                 Ok(match next {
@@ -1689,14 +1769,33 @@ fn approve_computer_inspection(hwnd: HWND) {
             "Primus will inspect accessible controls and visible text in {name}, then send that UI information and your instruction to Gemini to prepare a plan, and again if the task needs more steps. Password fields and their contents are excluded. No screen capture is used. Continue?"
         )
     };
-    let approved = unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(disclosure),
-            w!("Allow UI inspection for this task?"),
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    } == IDOK;
+    let mut granted = false;
+    let mut from_prompt = false;
+    with_app(|app| (granted, from_prompt) = (control_granted(app), app.from_prompt));
+    let mut approved = granted
+        || unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(disclosure),
+                w!("Allow UI inspection for this task?"),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        } == IDOK;
+    if approved && !granted {
+        let mut asker = hwnd;
+        with_ui(|ui| asker = if from_prompt { ui.prompt.hwnd } else { ui.main.hwnd });
+        let choice = control_duration_menu(asker);
+        approved = choice.is_some();
+        if let Some(seconds) = choice.and_then(|d| d.seconds()) {
+            with_app(|app| {
+                app.control_grant
+                    .grant(Duration::from_secs(seconds), Instant::now(), SystemTime::now());
+                // SAFETY: a timer on our own window.
+                unsafe { SetTimer(Some(hwnd), CONTROL_TIMER, 1000, None) };
+                emit(app, &desktop_state(app));
+            });
+        }
+    }
     CONTROL_APPROVING.set(false);
     if !approved {
         with_app(|app| {
@@ -1809,14 +1908,18 @@ fn approve_computer_plan(hwnd: HWND) {
     );
     CONTROL_APPROVING.set(true);
     refresh_orb();
-    let approved = unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(prompt),
-            w!("Approve computer-control plan?"),
-            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    } == IDOK;
+    // An unconfirmed last step is always shown, so nothing is done twice.
+    let mut granted = false;
+    with_app(|app| granted = control_granted(app) && !pending.task.unsure);
+    let approved = granted
+        || unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(prompt),
+                w!("Approve computer-control plan?"),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        } == IDOK;
     if approved {
         for step in pending
             .plan
@@ -1983,6 +2086,33 @@ fn screen_approval_dialog(parent: HWND) -> Option<CaptureDuration> {
     }
 }
 
+fn control_granted(app: &App) -> bool {
+    app.control_grant.remaining(Instant::now(), SystemTime::now()).is_some()
+}
+
+/// How long to stop asking about computer tasks. None cancels.
+fn control_duration_menu(parent: HWND) -> Option<CaptureDuration> {
+    match floating::menu(
+        parent,
+        &[
+            (1, "Allow this task only", true),
+            (2, "Allow computer tasks for 5 minutes", true),
+            (3, "Allow computer tasks for 10 minutes", true),
+            (4, "Allow computer tasks for 15 minutes", true),
+            (5, "Allow computer tasks for 30 minutes", true),
+            (6, "Allow computer tasks for 1 hour", true),
+        ],
+    ) {
+        1 => Some(CaptureDuration::AskEveryTime),
+        2 => Some(CaptureDuration::Minutes(5)),
+        3 => Some(CaptureDuration::Minutes(10)),
+        4 => Some(CaptureDuration::Minutes(15)),
+        5 => Some(CaptureDuration::Minutes(30)),
+        6 => Some(CaptureDuration::Minutes(60)),
+        _ => None,
+    }
+}
+
 fn desktop_state(app: &App) -> serde_json::Value {
     serde_json::json!({
         "type":"desktop",
@@ -1993,7 +2123,8 @@ fn desktop_state(app: &App) -> serde_json::Value {
         "captureDuration":app.settings.capture_duration.setting_value(),
         "customMinutes":match app.settings.capture_duration { CaptureDuration::CustomMinutes(m)=>m,_=>10 },
         "authorizationRemaining":app.screen_permission.remaining(Instant::now(),SystemTime::now()).unwrap_or_default().as_secs(),
-        "controlActive":app.control_permission.is_active(),
+        "controlActive":app.control_permission.is_active() || control_granted(app),
+        "controlRemaining":app.control_grant.remaining(Instant::now(),SystemTime::now()).unwrap_or_default().as_secs(),
         "controlTarget":app.control_target_name,
     })
 }
@@ -2033,6 +2164,7 @@ fn change_desktop(hwnd: HWND, request: &serde_json::Value) {
             });
         }
         if request["revokeControlAuthorization"].as_bool() == Some(true) {
+            app.control_grant.revoke();
             app.capture_epoch.fetch_add(1, Ordering::SeqCst);
             app.control_permission.revoke();
             app.control_executing = false;
@@ -2178,14 +2310,13 @@ fn launch(text: &str) -> Option<String> {
         launcher::Request::Open(name) => {
             let apps = start_apps();
             let names: Vec<String> = apps.iter().map(|a| a.0.clone()).collect();
-            match launcher::matches(&name, &names).as_slice() {
+            let blank = launcher::blank_word(&name);
+            match launcher::matches(&launcher::app_name(&name), &names).as_slice() {
                 [] => None,
                 [one] => {
                     let (app, id) = &apps[*one];
                     // The id comes from Windows' own list and is one argument.
-                    let started = std::process::Command::new("explorer.exe")
-                        .arg(format!("shell:AppsFolder\\{id}"))
-                        .spawn();
+                    let started = start_app(id, blank);
                     Some(match started {
                         Ok(_) => format!("Opening {app}."),
                         Err(e) => format!("I could not open {app}: {e}"),
@@ -2249,6 +2380,180 @@ fn launch(text: &str) -> Option<String> {
     }
 }
 
+/// Starts a Start-menu app; `blank` starts Word on an empty document.
+fn start_app(id: &str, blank: bool) -> std::io::Result<std::process::Child> {
+    if blank {
+        let mut command = std::process::Command::new("cmd.exe");
+        // A fixed command line: nothing from the request goes into it.
+        command.args(["/C", "start", "", "winword.exe", "/w"]);
+        std::os::windows::process::CommandExt::creation_flags(&mut command, NO_WINDOW);
+        return command.spawn();
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(format!("shell:AppsFolder\\{id}"))
+        .spawn()
+}
+
+/// Opens the app, then hands the rest of the request to computer control once
+/// its window is there. False when this is not such a request.
+fn chained(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
+    let Some((name, task)) = launcher::parse_chain(text) else {
+        return false;
+    };
+    let mut ready = false;
+    with_app(|app| ready = !app.chat.is_busy() && !app.capturing && !app.paused);
+    if !ready || CHAIN.lock().is_ok_and(|c| c.is_some()) {
+        return false;
+    }
+    let apps = start_apps();
+    let names: Vec<String> = apps.iter().map(|a| a.0.clone()).collect();
+    let blank = launcher::blank_word(&name);
+    let [one] = launcher::matches(&launcher::app_name(&name), &names)[..] else {
+        return false;
+    };
+    open_then(hwnd, text, one, task, blank, from_prompt);
+    true
+}
+
+/// Opens app `one`, then does `task` in it once its window is there.
+fn open_then(hwnd: HWND, text: &str, one: usize, task: String, blank: bool, from_prompt: bool) {
+    let apps = start_apps();
+    let (app_name, id) = apps[one].clone();
+    let before: Vec<isize> = closable_windows().iter().map(|w| w.0).collect();
+    if let Err(e) = start_app(&id, blank) {
+        with_app(|app| {
+            let actions = app
+                .chat
+                .answered(text, &format!("I could not open {app_name}: {e}"), &app.host);
+            perform(app, hwnd, actions);
+        });
+        return;
+    }
+    if task.is_empty() {
+        with_app(|app| {
+            let actions = app.chat.answered(text, &format!("Opening {app_name}."), &app.host);
+            perform(app, hwnd, actions);
+        });
+        return;
+    }
+    if let Ok(mut chain) = CHAIN.lock() {
+        *chain = Some((format!("In {app_name}: {task}"), None, from_prompt));
+    }
+    with_app(|app| {
+        emit(
+            app,
+            &serde_json::json!({"type":"notice","text":format!("Opening {app_name}, then doing the rest…")}),
+        )
+    });
+    let window = hwnd.0 as usize;
+    thread::spawn(move || {
+        let mut found = None;
+        for attempt in 0..50 {
+            thread::sleep(Duration::from_millis(300));
+            let open = closable_windows();
+            let listed: Vec<(String, String)> = open.iter().map(|w| (w.1.clone(), w.2.clone())).collect();
+            let matching = launcher::matching_windows(&app_name, &listed).unwrap_or_default();
+            // A new window first; after 3 s, one the app already had.
+            found = matching
+                .iter()
+                .find(|i| !before.contains(&open[**i].0))
+                .or_else(|| matching.first().filter(|_| !blank && attempt >= 10))
+                .map(|i| open[*i].0);
+            if found.is_some() {
+                break;
+            }
+        }
+        // Give the new window time to build its controls.
+        thread::sleep(Duration::from_millis(if blank { 3000 } else { 800 }));
+        if let Ok(mut chain) = CHAIN.lock()
+            && let Some(chain) = chain.as_mut()
+        {
+            chain.1 = found;
+        }
+        // SAFETY: posting to our own window.
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_CHAIN, WPARAM(0), LPARAM(0)) };
+    });
+}
+
+/// Asks the model about a request the fixed phrases missed. False when it is
+/// not worth asking, so it is handled as usual.
+fn routed(hwnd: HWND, request: &serde_json::Value, from_prompt: bool) -> bool {
+    let text = request["text"].as_str().unwrap_or_default().trim().to_string();
+    if request["routed"].as_bool() == Some(true)
+        || !request["target"].as_str().unwrap_or_default().is_empty()
+        || !launcher::may_be_action(&text)
+    {
+        return false;
+    }
+    let mut key = None;
+    with_app(|app| {
+        if !app.chat.is_busy() && !app.capturing && !app.paused {
+            key = app.host.api_key();
+        }
+    });
+    let Some(key) = key else { return false };
+    if ROUTE.lock().is_ok_and(|r| r.is_some()) || CHAIN.lock().is_ok_and(|c| c.is_some()) {
+        return false;
+    }
+    let mut again = request.clone();
+    again["routed"] = true.into();
+    if let Ok(mut route) = ROUTE.lock() {
+        *route = Some((again, String::new(), from_prompt));
+    }
+    with_app(|app| {
+        emit(
+            app,
+            &serde_json::json!({"type":"notice","text":"Working out what you need…"}),
+        )
+    });
+    let model = load_model();
+    let window = hwnd.0 as usize;
+    thread::spawn(move || {
+        let names: Vec<String> = start_apps().iter().map(|a| a.0.clone()).collect();
+        // A failed call leaves the reply empty: the message is handled as usual.
+        let raw = ask_model(&model, &key, launcher::route_prompt(&text, &names)).unwrap_or_default();
+        if let Ok(mut route) = ROUTE.lock()
+            && let Some(route) = route.as_mut()
+        {
+            route.1 = raw;
+        }
+        // SAFETY: posting to our own window.
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_ROUTE, WPARAM(0), LPARAM(0)) };
+    });
+    true
+}
+
+fn continue_route(hwnd: HWND) {
+    let Some((request, raw, from_prompt)) = ROUTE.lock().ok().and_then(|mut r| r.take()) else {
+        return;
+    };
+    let names: Vec<String> = start_apps().iter().map(|a| a.0.clone()).collect();
+    match launcher::parse_route(&raw, &names) {
+        Some((one, task, blank)) => {
+            let text = request["text"].as_str().unwrap_or_default();
+            open_then(hwnd, text, one, task, blank, from_prompt);
+        }
+        None => page_message(hwnd, &request.to_string(), from_prompt),
+    }
+}
+
+fn continue_chain(hwnd: HWND) {
+    let Some((task, window, from_prompt)) = CHAIN.lock().ok().and_then(|mut c| c.take()) else {
+        return;
+    };
+    match window {
+        Some(window) => ask_computer(hwnd, &task, &window.to_string(), from_prompt),
+        None => with_app(|app| {
+            let actions = app.chat.answered(
+                &task,
+                "I asked Windows to open the app but could not find its window, so I did not do the rest.",
+                &app.host,
+            );
+            perform(app, hwnd, actions);
+        }),
+    }
+}
+
 /// Handles "open X", "close X" and "switch to X" without a model or API key.
 fn launched(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
     let mut ready = false;
@@ -2285,12 +2590,22 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
         let _ = unsafe { PostMessageW(Some(owner()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         return;
     }
+    if matches!(kind, "send" | "computer") && chained(hwnd, text, from_prompt) {
+        return;
+    }
     if matches!(kind, "send" | "computer") && launched(hwnd, text, from_prompt) {
         return;
     }
     // The floating prompt starts a new conversation each time.
     if matches!(kind, "new" | "open" | "delete") || (kind == "send" && from_prompt) {
         with_app(forget_files);
+    }
+    // A file request is never handed to the model that opens apps.
+    if matches!(kind, "send" | "computer")
+        && !(kind == "send" && Windows.wants_files(text))
+        && routed(hwnd, &request, from_prompt)
+    {
+        return;
     }
     match kind {
         "send" if !text.is_empty() => return ask(hwnd, text, false, from_prompt),
@@ -2402,6 +2717,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             with_app(|app| {
                 app.capture_epoch.fetch_add(1, Ordering::SeqCst);
                 app.screen_permission.revoke();
+                app.control_grant.revoke();
                 app.control_permission.revoke();
                 app.shortcut.release(&mut SystemKeys(h));
             });
@@ -2452,6 +2768,26 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_INSPECT => approve_inspection(h),
         WM_COMPUTER => approve_computer_inspection(h),
         WM_APPROVE_PLAN => approve_computer_plan(h),
+        WM_CHAIN => continue_chain(h),
+        WM_ROUTE => continue_route(h),
+        WM_TIMER if w.0 == CONTROL_TIMER => {
+            let mut expired = false;
+            with_app(|app| {
+                expired = !control_granted(app);
+                if expired {
+                    app.control_grant.revoke();
+                    emit(
+                        app,
+                        &serde_json::json!({"type":"notice","text":"Computer-control approval expired. Primus will ask again."}),
+                    );
+                }
+                emit(app, &desktop_state(app));
+            });
+            if expired {
+                // SAFETY: our own timer.
+                let _ = unsafe { KillTimer(Some(h), CONTROL_TIMER) };
+            }
+        }
         WM_ADD_FOLDER => add_folder(h),
         WM_SHOW_MAIN => open_main(),
         WM_HOTKEY if w.0 as i32 == floating::HOTKEY_ID => activate(h),
@@ -2772,6 +3108,7 @@ fn start() -> Result<(), String> {
                 settings,
                 screen_permission: ScreenPermission::default(),
                 control_permission: ControlPermission::default(),
+                control_grant: ScreenPermission::default(),
                 control_awaiting: false,
                 control_target_name: None,
                 pending_computer: None,

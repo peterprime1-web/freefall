@@ -26,12 +26,56 @@ const PLAIN: &[&str] = &[
     "c", "cpp", "h", "cs", "go", "php", "rb", "sql", "toml", "yaml", "yml", "ini", "log", "tex", "kt", "swift",
 ];
 
-pub fn supported(path: &Path) -> bool {
-    let ext = super::search::extension(path);
-    !secret(path) && (PLAIN.contains(&ext.as_str()) || ["pdf", "docx", "pptx", "xlsx"].contains(&ext.as_str()))
+const PICTURES: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff"];
+
+pub fn picture(path: &Path) -> bool {
+    PICTURES.contains(&super::search::extension(path).as_str())
 }
 
+/// Pictures count only on Windows, which can recognise the text in them.
+pub fn supported(path: &Path) -> bool {
+    let ext = super::search::extension(path);
+    !secret(path)
+        && (PLAIN.contains(&ext.as_str())
+            || ["pdf", "docx", "pptx", "xlsx"].contains(&ext.as_str())
+            || (cfg!(windows) && picture(path)))
+}
+
+/// Text recognised in a picture, or in each page of a scanned PDF.
+#[cfg(windows)]
+fn recognise(path: &Path) -> Result<Vec<Section>, String> {
+    let (pages, what) = if picture(path) {
+        (vec![crate::win::ocr::image(path)?], "picture")
+    } else {
+        (crate::win::ocr::pdf(path)?, "page")
+    };
+    Ok(pages
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Section {
+            label: format!("{what} {} (text recognition)", i + 1),
+            text,
+        })
+        .collect())
+}
+
+#[cfg(not(windows))]
+fn recognise(_: &Path) -> Result<Vec<Section>, String> {
+    Ok(Vec::new())
+}
+
+/// The text a file holds as text; pictures and scans give none. Content
+/// search uses this, as recognising every file would be far too slow.
 pub fn extract(path: &Path) -> Result<Vec<Section>, String> {
+    read_sections(path, false)
+}
+
+/// Like [`extract`], but also recognises pictures and scanned PDFs.
+pub fn extract_with_ocr(path: &Path) -> Result<Vec<Section>, String> {
+    read_sections(path, true)
+}
+
+fn read_sections(path: &Path, ocr: bool) -> Result<Vec<Section>, String> {
     if secret(path) {
         return Err("Primus does not read files that hold passwords or keys.".into());
     }
@@ -43,13 +87,20 @@ pub fn extract(path: &Path) -> Result<Vec<Section>, String> {
         return Err("The file is larger than 25 MB.".into());
     }
     let bytes = fs::read(path).map_err(|_| "The file could not be read.")?;
-    let sections = match super::search::extension(path).as_str() {
+    let mut sections = match super::search::extension(path).as_str() {
+        _ if picture(path) => Vec::new(),
         "pdf" => pdf(&bytes)?,
         "docx" => docx(&bytes)?,
         "pptx" => pptx(&bytes)?,
         "xlsx" => xlsx(&bytes)?,
         _ => plain(&text(&bytes)),
     };
+    if ocr
+        && (picture(path) || super::search::extension(path) == "pdf")
+        && sections.iter().all(|s| s.text.trim().is_empty())
+    {
+        sections = recognise(path)?;
+    }
     let mut total = 0;
     for section in &sections {
         total += section.text.len();
@@ -66,7 +117,7 @@ pub fn extract(path: &Path) -> Result<Vec<Section>, String> {
         })
         .collect();
     if sections.is_empty() {
-        return Err("No readable text. It may be empty or a scan; Primus has no text recognition yet.".into());
+        return Err("No readable text was found in it.".into());
     }
     Ok(sections)
 }
