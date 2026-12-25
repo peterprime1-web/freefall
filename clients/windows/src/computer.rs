@@ -208,7 +208,7 @@ impl Shortcut {
     pub fn consequential(self) -> bool {
         matches!(
             self,
-            Shortcut::Cut | Shortcut::Paste | Shortcut::Save | Shortcut::CloseTab
+            Shortcut::Cut | Shortcut::Paste | Shortcut::Undo | Shortcut::Redo | Shortcut::Save | Shortcut::CloseTab
         )
     }
 }
@@ -360,6 +360,11 @@ fn consequential(e: &AxElement) -> bool {
         "enable",
         "disable",
         "sign",
+        "paste",
+        "cut",
+        "close",
+        "undo",
+        "redo",
     ]
     .iter()
     .any(|word| label.split(|c: char| !c.is_alphanumeric()).any(|part| part == *word))
@@ -425,7 +430,7 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
             "select" if matches!(target.role.as_str(), "field" | "combobox" | "document" | "text") => {
                 StepAction::Select(text(row, "text", MAX_TYPE_CHARS)?)
             }
-            "shortcut" => {
+            "shortcut" if matches!(target.role.as_str(), "field" | "combobox" | "document") => {
                 let found = Shortcut::ALL
                     .iter()
                     .find(|e| row["keys"].as_str() == Some(e.0))
@@ -446,6 +451,14 @@ pub fn parse_plan(raw: &str, elements: &[AxElement]) -> Result<Plan, String> {
                 ));
             }
         };
+        // Typing appends; it would not replace the selection the plan made.
+        if matches!(action, StepAction::Type(_))
+            && steps
+                .iter()
+                .any(|s: &Step| s.element == id && matches!(s.action, StepAction::Select(_)))
+        {
+            return Err("computer plan would type after selecting, which does not replace text".into());
+        }
         steps.push(Step {
             element: id,
             action,
@@ -790,5 +803,19 @@ mod tests {
         let more = parse_plan(r#"{"summary":"s","steps":[],"more":true}"#, &[]);
         assert_eq!(more.map(|p| p.more), Ok(true));
         assert!(continuation_note(&["clicked \"Save as\"".into()]).contains("Save as"));
+    }
+
+    #[test]
+    fn a_plan_cannot_aim_a_shortcut_at_a_button_or_type_over_a_selection() {
+        let elements = [control(1, "button", "Go"), control(2, "field", "Body")];
+        assert!(
+            plan(
+                r#"{"element":1,"action":"shortcut","keys":"ctrl+a","reason":"r"}"#,
+                &elements
+            )
+            .is_err()
+        );
+        let replace = r#"{"element":2,"action":"select","text":"a","reason":"r"},{"element":2,"action":"type","text":"b","reason":"r"}"#;
+        assert!(plan(replace, &elements).is_err());
     }
 }

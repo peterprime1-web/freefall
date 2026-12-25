@@ -216,6 +216,22 @@ impl WinAx {
         unsafe { live.SetFocus() }.map_err(err("focus"))
     }
 
+    /// Whether keys would go to exactly this control right now.
+    pub fn has_focus(&self, target: TargetBinding, element: &AxElement) -> Result<(), String> {
+        let live = self.live(target, element)?;
+        // SAFETY: comparing two elements from this UI Automation client.
+        let same = unsafe {
+            self.uia
+                .GetFocusedElement()
+                .and_then(|focused| self.uia.CompareElements(&focused, &live))
+        }
+        .map_err(err("focused element"))?;
+        if !same.as_bool() {
+            return Err("The approved control did not take focus, so no keys were sent.".into());
+        }
+        Ok(())
+    }
+
     /// Selects `text` inside the control and reads the selection back.
     pub fn select_text(&self, target: TargetBinding, element: &AxElement, text: &str) -> Result<(), String> {
         let live = self.live(target, element)?;

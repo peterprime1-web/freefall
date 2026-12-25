@@ -549,7 +549,7 @@ fn computer_prompt(instruction: &str, title: &str, elements: &[freefall_client_c
     let table = serde_json::to_string(elements).unwrap_or_else(|_| "[]".into());
     format!(
         "You are Primus, preparing a Windows computer task. User instruction: {instruction}\nTarget application: {title}\nAccessible controls, numbered exactly as shown: {table}\n\
-Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"select\"|\"scroll\"|\"key\"|\"shortcut\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"keys\":\"ctrl+a\"|\"ctrl+c\"|\"ctrl+x\"|\"ctrl+v\"|\"ctrl+z\"|\"ctrl+y\"|\"ctrl+f\"|\"ctrl+t\"|\"ctrl+n\"|\"ctrl+l\"|\"ctrl+s\"|\"ctrl+w\"|\"shift+tab\", optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}],\"more\":boolean}}. \"select\" highlights the exact \"text\" inside a control. Set \"more\" to true only if further steps are needed after these, for example inside a dialog they open. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
+Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"select\"|\"scroll\"|\"key\"|\"shortcut\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"keys\":\"ctrl+a\"|\"ctrl+c\"|\"ctrl+x\"|\"ctrl+v\"|\"ctrl+z\"|\"ctrl+y\"|\"ctrl+f\"|\"ctrl+t\"|\"ctrl+n\"|\"ctrl+l\"|\"ctrl+s\"|\"ctrl+w\"|\"shift+tab\", optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}],\"more\":boolean}}. \"select\" highlights the exact \"text\" inside a control. \"type\" always appends and never replaces a selection. Shortcuts apply only to fields, comboboxes and documents. Set \"more\" to true only if further steps are needed after these, for example inside a dialog they open. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
     )
 }
 
@@ -893,10 +893,9 @@ fn run_step(
             unsafe {
                 let _ = SetForegroundWindow(hwnd);
             }
-            if matches!(current.role.as_str(), "field" | "combobox" | "document") {
-                ax.focus_element(target, &current)?;
-            }
+            ax.focus_element(target, &current)?;
             thread::sleep(Duration::from_millis(100));
+            ax.has_focus(target, &current)?;
             if !live() {
                 return Err("Computer task stopped.".into());
             }
@@ -920,7 +919,10 @@ fn run_step(
                 Outcome::Unverified
             });
         }
-        StepAction::Shortcut(computer::Shortcut::SelectAll) => return Ok(Outcome::Unchecked),
+        // Selections and focus moves do not show in the control tree.
+        StepAction::Shortcut(
+            computer::Shortcut::SelectAll | computer::Shortcut::Address | computer::Shortcut::PreviousField,
+        ) => return Ok(Outcome::Unchecked),
         _ => {}
     }
     // A dialog that the step closed is itself the effect.
@@ -1458,6 +1460,22 @@ fn finish_computer_error(app: &mut App, hwnd: HWND, generation: u64, error: Stri
     perform(app, hwnd, actions);
 }
 
+/// The user said no to a plan. That is a normal reply, not a failure, and it
+/// records what had already been done.
+fn decline_computer(app: &mut App, hwnd: HWND, generation: u64, done: &[String], why: &str) {
+    app.control_awaiting = false;
+    app.control_executing = false;
+    app.control_permission.revoke();
+    let report = if done.is_empty() {
+        format!("{why} No actions were performed.")
+    } else {
+        format!("{why} Nothing more was done. Earlier in this task: {}", done.join("; "))
+    };
+    let mut actions = app.chat.delta(generation, &report);
+    actions.extend(app.chat.finished(generation, None, &app.host));
+    perform(app, hwnd, actions);
+}
+
 fn approve_computer_inspection(hwnd: HWND) {
     let mut pending = None;
     with_app(|app| pending = app.pending_computer.take());
@@ -1633,11 +1651,12 @@ fn approve_computer_plan(hwnd: HWND) {
             {
                 CONTROL_APPROVING.set(false);
                 with_app(|app| {
-                    finish_computer_error(
+                    decline_computer(
                         app,
                         hwnd,
                         pending.generation,
-                        "Consequential action was not approved. No further computer actions were performed.".into(),
+                        &pending.task.done,
+                        "Consequential action was not approved.",
                     )
                 });
                 refresh_orb();
@@ -1648,15 +1667,12 @@ fn approve_computer_plan(hwnd: HWND) {
     CONTROL_APPROVING.set(false);
     if !approved {
         with_app(|app| {
-            finish_computer_error(
+            decline_computer(
                 app,
                 hwnd,
                 pending.generation,
-                if pending.task.round == 0 {
-                    "Computer-control plan canceled. No actions were performed.".into()
-                } else {
-                    format!("Stopped. Earlier in this task: {}", pending.task.done.join("; "))
-                },
+                &pending.task.done,
+                "Computer-control plan canceled.",
             )
         });
         refresh_orb();
