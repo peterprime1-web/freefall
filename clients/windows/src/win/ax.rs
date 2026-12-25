@@ -20,12 +20,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
+    UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::core::BSTR;
 
@@ -191,6 +191,55 @@ fn map_rects(e: &mut UiaElement, region: [f64; 4], frame: [u32; 2]) {
     e.rect = uia::frame_rect([r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64], region, frame);
     for c in &mut e.children {
         map_rects(c, region, frame);
+    }
+}
+
+impl WinAx {
+    /// The live element behind a table entry of the last read; never a
+    /// password field.
+    fn live(&self, target: TargetBinding, element: &AxElement) -> Result<IUIAutomationElement, String> {
+        let start = probe::memo_start_time();
+        let found = uia::locate(&self.last, element, &start, target).ok_or("stale_target")?;
+        if found.is_password {
+            return Err("bad_command: secure text fields are never touched".into());
+        }
+        self.store
+            .get(found.handle)
+            .cloned()
+            .ok_or_else(|| "stale_target".into())
+    }
+
+    /// Gives the control keyboard focus, for a shortcut the user approved.
+    pub fn focus_element(&self, target: TargetBinding, element: &AxElement) -> Result<(), String> {
+        let live = self.live(target, element)?;
+        // SAFETY: a call on a live element of the bound target.
+        unsafe { live.SetFocus() }.map_err(err("focus"))
+    }
+
+    /// Selects `text` inside the control and reads the selection back.
+    pub fn select_text(&self, target: TargetBinding, element: &AxElement, text: &str) -> Result<(), String> {
+        let live = self.live(target, element)?;
+        // SAFETY: TextPattern calls on a live, non-password element.
+        let selected = unsafe {
+            let pattern = live
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .map_err(|_| "This control does not support selecting text.")?;
+            let range = pattern
+                .DocumentRange()
+                .and_then(|r| r.FindText(&BSTR::from(text), false, true))
+                .map_err(|_| "That text was not found in the control.")?;
+            range.Select().map_err(err("select"))?;
+            pattern
+                .GetSelection()
+                .and_then(|s| s.GetElement(0))
+                .and_then(|r| r.GetText(-1))
+                .map_err(err("read selection"))?
+                .to_string()
+        };
+        if selected.to_lowercase() != text.to_lowercase() {
+            return Err("The app did not select that text.".into());
+        }
+        Ok(())
     }
 }
 

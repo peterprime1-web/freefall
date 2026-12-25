@@ -47,7 +47,13 @@ choosing **Exit** quits Primus, orb and tray icon included. The shortcut and orb
 screen questions still need an explicit request, and Primus hides its own
 windows before the capture. Voice activation is not implemented.
 
-**Open and close apps.** Send "open Spotify", "close Notepad" or "switch to Chrome". This is done
+**Open and close apps.** Send "open Spotify", "close Notepad" or "switch to Chrome".
+
+Computer tasks can click, type, select text, scroll and use a fixed list of
+keys and shortcuts (never Alt or Windows-key combinations). A task stays in one
+app, including its dialogs. When it needs more steps, or a step fails or cannot
+be verified, Primus looks again and asks you to approve the next plan, up to
+four plans of six steps. This is done
 locally, with no model call or API key. Opening uses the Start menu list;
 closing is the same as clicking X, so the app can still ask to save. A name that
 fits several apps is asked about.

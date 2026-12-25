@@ -32,6 +32,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::{
     Win32::{
         Foundation::{E_POINTER, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -91,6 +92,7 @@ enum Reply {
         target: TargetBinding,
         target_hwnd: isize,
         elements: Vec<freefall_client_core::protocol::AxElement>,
+        task: Task,
         result: Result<ComputerPlan, String>,
     },
     ComputerProgress(u64, String),
@@ -105,7 +107,21 @@ struct PendingComputer {
     target_hwnd: isize,
 }
 
+/// One computer request across the plans it takes.
+#[derive(Clone)]
+struct Task {
+    model: String,
+    key: String,
+    instruction: String,
+    /// Plans already run.
+    round: usize,
+    done: Vec<String>,
+    /// The last step may or may not have taken effect.
+    unsure: bool,
+}
+
 struct PendingPlan {
+    task: Task,
     generation: u64,
     token: u64,
     target: TargetBinding,
@@ -533,7 +549,7 @@ fn computer_prompt(instruction: &str, title: &str, elements: &[freefall_client_c
     let table = serde_json::to_string(elements).unwrap_or_else(|_| "[]".into());
     format!(
         "You are Primus, preparing a Windows computer task. User instruction: {instruction}\nTarget application: {title}\nAccessible controls, numbered exactly as shown: {table}\n\
-Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"scroll\"|\"key\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}]}}. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
+Return ONLY one JSON object with this schema: {{\"summary\":string,\"steps\":[{{\"element\":integer,\"action\":\"press\"|\"focus\"|\"type\"|\"select\"|\"scroll\"|\"key\"|\"shortcut\",\"reason\":string, optional \"text\":string, optional \"direction\":\"up\"|\"down\", optional \"notches\":1..3, optional \"keys\":\"ctrl+a\"|\"ctrl+c\"|\"ctrl+x\"|\"ctrl+v\"|\"ctrl+z\"|\"ctrl+y\"|\"ctrl+f\"|\"ctrl+t\"|\"ctrl+n\"|\"ctrl+l\"|\"ctrl+s\"|\"ctrl+w\"|\"shift+tab\", optional \"key\":\"tab\"|\"escape\"|\"enter\"|\"up\"|\"down\"|\"left\"|\"right\"|\"home\"|\"end\"|\"pageup\"|\"pagedown\"}}],\"more\":boolean}}. \"select\" highlights the exact \"text\" inside a control. Set \"more\" to true only if further steps are needed after these, for example inside a dialog they open. Use at most six steps. Keep the target in the background: never use focus; type into fields with the type action. Use only element numbers present in the table. Never invent coordinates, controls, element IDs, or executable commands. If the target is ambiguous or the request cannot be performed with these controls, return {{\"summary\":\"Cannot safely identify the requested control\",\"steps\":[]}}. Do not plan sending/submitting/purchasing/deleting/installing/overwriting or other consequential actions unless the user explicitly requested that exact action."
     )
 }
 
@@ -756,6 +772,7 @@ fn plan_computer(
             })();
             let reply = match result {
                 Ok((target, target_hwnd, elements, plan)) => Reply::ComputerPlanned {
+                    task: Task { model, key, instruction, round: 0, done: Vec::new(), unsure: false },
                     generation,
                     token,
                     target,
@@ -764,6 +781,7 @@ fn plan_computer(
                     result: Ok(plan),
                 },
                 Err(error) => Reply::ComputerPlanned {
+                    task: Task { model, key, instruction, round: 0, done: Vec::new(), unsure: false },
                     generation,
                     token,
                     target: TargetBinding { pid: 0, start_time: 0 },
@@ -787,66 +805,270 @@ fn plan_computer(
     }
 }
 
+/// The target's window to work in now: a dialog it opened, if it has one.
+fn current_window(target: TargetBinding, fallback: isize, primus_pid: u32) -> Result<Target, String> {
+    // SAFETY: a plain read.
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    let windows = crate::win::probe::windows();
+    let top = crate::winlist::paint_order(&windows, target).last().map(|(h, _)| *h);
+    let front = (crate::win::probe::pid_of(crate::win::probe::hwnd(front)) == target.pid).then_some(front);
+    let found = [front, top, Some(fallback)]
+        .into_iter()
+        .flatten()
+        .find_map(|h| computer_target(h, primus_pid).ok().filter(|t| t.binding == target));
+    found.ok_or_else(|| "The target app closed or is no longer on screen.".into())
+}
+
+enum Outcome {
+    Verified,
+    /// Sent, and Windows offers no way to see its effect.
+    Unchecked,
+    Unverified,
+}
+
+fn run_step(
+    ax: &mut crate::win::ax::WinAx,
+    input: &mut crate::win::input::WinInput,
+    target: TargetBinding,
+    hwnd: HWND,
+    step: &computer::Step,
+    elements: &[freefall_client_core::protocol::AxElement],
+    live: &dyn Fn() -> bool,
+) -> Result<Outcome, String> {
+    let (_, before) = read_computer_tree(ax, target, hwnd)?;
+    let original = elements
+        .iter()
+        .find(|e| e.n == Some(step.element))
+        .ok_or("Planned UI element is missing.")?;
+    let current = computer::find_revalidated_element(original, &before)?;
+    // SAFETY: a plain read.
+    let clipboard = unsafe { GetClipboardSequenceNumber() };
+    if !live() {
+        return Err("Computer task stopped.".into());
+    }
+    match &step.action {
+        StepAction::Press => {
+            ax.act(target, &current, &AxAction::Press)?;
+        }
+        StepAction::Focus => {
+            ax.act(target, &current, &AxAction::Focus)?;
+        }
+        StepAction::Type(text) => {
+            ax.act(target, &current, &AxAction::Insert(text.clone()))?;
+        }
+        StepAction::Select(text) => {
+            ax.select_text(target, &current, text)?;
+            return Ok(Outcome::Verified);
+        }
+        StepAction::Scroll { direction, notches } => {
+            let mut r = RECT::default();
+            // SAFETY: a query on the target window.
+            unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|_| "The target app window closed.")?;
+            let dy = match direction {
+                Scroll::Up => 3 * i64::from(*notches),
+                Scroll::Down => -3 * i64::from(*notches),
+            };
+            let at = PlannedEvent::MouseMove {
+                x: (r.left + current.x as i32 + current.w as i32 / 2) as f64,
+                y: (r.top + current.y as i32 + current.h as i32 / 2) as f64,
+            };
+            input.post(
+                &[at, PlannedEvent::Scroll { dx: 0, dy }],
+                Mode::Background,
+                Some(target),
+            )?;
+        }
+        StepAction::Key(key) => {
+            let key = key.name();
+            let events = [
+                PlannedEvent::KeyDown { key: key.into() },
+                PlannedEvent::KeyUp { key: key.into() },
+            ];
+            input.post(&events, Mode::Background, Some(target))?;
+        }
+        StepAction::Shortcut(shortcut) => {
+            // Windows only honors a shortcut in the app that is in front, so
+            // bring it there; the input layer refuses if it is not.
+            // SAFETY: a stale window handle only makes this fail.
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if matches!(current.role.as_str(), "field" | "combobox" | "document") {
+                ax.focus_element(target, &current)?;
+            }
+            thread::sleep(Duration::from_millis(100));
+            if !live() {
+                return Err("Computer task stopped.".into());
+            }
+            let [modifier, key] = shortcut.keys();
+            let events = [
+                PlannedEvent::KeyDown { key: modifier.into() },
+                PlannedEvent::KeyDown { key: key.into() },
+                PlannedEvent::KeyUp { key: key.into() },
+                PlannedEvent::KeyUp { key: modifier.into() },
+            ];
+            input.post(&events, Mode::Drive, Some(target))?;
+        }
+    }
+    thread::sleep(Duration::from_millis(250));
+    match &step.action {
+        StepAction::Shortcut(computer::Shortcut::Copy | computer::Shortcut::Cut) => {
+            // SAFETY: a plain read.
+            return Ok(if unsafe { GetClipboardSequenceNumber() } != clipboard {
+                Outcome::Verified
+            } else {
+                Outcome::Unverified
+            });
+        }
+        StepAction::Shortcut(computer::Shortcut::SelectAll) => return Ok(Outcome::Unchecked),
+        _ => {}
+    }
+    // A dialog that the step closed is itself the effect.
+    // SAFETY: a plain query.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        && crate::win::probe::start_time(target.pid) == Some(target.start_time)
+    {
+        return Ok(Outcome::Verified);
+    }
+    let (_, after) = read_computer_tree(ax, target, hwnd)?;
+    let verified = match &step.action {
+        StepAction::Type(text) => computer::find_revalidated_element(original, &after)
+            .is_ok_and(|e| e.value.as_deref().is_some_and(|v| v.contains(text.as_str()))),
+        _ => before != after,
+    };
+    Ok(if verified {
+        Outcome::Verified
+    } else {
+        Outcome::Unverified
+    })
+}
+
 fn execute_computer_plan(
     tx: Sender<Reply>,
     epoch: Arc<AtomicU64>,
     owner: HWND,
-    generation: u64,
-    token: u64,
-    target: TargetBinding,
+    pending: PendingPlan,
     permission: ControlPermission,
-    target_hwnd: isize,
-    elements: Vec<freefall_client_core::protocol::AxElement>,
-    plan: ComputerPlan,
+    primus_pid: u32,
 ) {
+    let PendingPlan {
+        mut task,
+        generation,
+        token,
+        target,
+        target_hwnd,
+        elements,
+        plan,
+    } = pending;
     let window = owner.0 as usize;
     let wake = move || unsafe {
         let _ = PostMessageW(Some(HWND(window as *mut _)), WM_PROVIDER, WPARAM(0), LPARAM(0));
     };
     let worker_tx = tx.clone();
-    let launched = thread::Builder::new().name("primus-computer-actions".into()).spawn(move || {
-        let result = (|| {
-            crate::win::init()?;
-            let hwnd = crate::win::probe::hwnd(target_hwnd);
-            let mut ax = crate::win::ax::WinAx::new(true)?;
-            let mut input = crate::win::input::WinInput::default();
-            for (completed, step) in plan.steps.iter().enumerate() {
-                if !permission.authorizes(target) || !capture_token_current(&epoch, token) { return Err("Computer task stopped or control permission was revoked.".into()); }
-                let text = format!("Step {} of {}: {}", completed + 1, plan.steps.len(), step.reason);
-                let _ = worker_tx.send(Reply::ComputerProgress(token, text)); wake();
-                let (_, before) = read_computer_tree(&mut ax, target, hwnd)?;
-                let original = elements.iter().find(|e| e.n == Some(step.element)).ok_or("Planned UI element is missing.")?;
-                let current = computer::find_revalidated_element(original, &before)?;
-                if !capture_token_current(&epoch, token) { return Err("Computer task stopped.".into()); }
-                let outcome = match &step.action {
-                    StepAction::Press => ax.act(target, &current, &AxAction::Press)?.to_string(),
-                    StepAction::Focus => ax.act(target, &current, &AxAction::Focus)?.to_string(),
-                    StepAction::Type(text) => ax.act(target, &current, &AxAction::Insert(text.clone()))?.to_string(),
-                    StepAction::Scroll { direction, notches } => {
-                        let mut r = RECT::default(); unsafe { GetWindowRect(hwnd, &mut r) }.map_err(|_| "The target app window closed.")?;
-                        let dy = match direction { Scroll::Up => 3 * i64::from(*notches), Scroll::Down => -3 * i64::from(*notches) };
-                        input.post(&[PlannedEvent::MouseMove { x:(r.left + current.x as i32 + current.w as i32/2) as f64, y:(r.top + current.y as i32 + current.h as i32/2) as f64 }, PlannedEvent::Scroll { dx:0, dy }], Mode::Background, Some(target))?.to_string()
+    let launched = thread::Builder::new()
+        .name("primus-computer-actions".into())
+        .spawn(move || {
+            let result = (|| -> Result<Reply, String> {
+                crate::win::init()?;
+                let hwnd = crate::win::probe::hwnd(target_hwnd);
+                let mut ax = crate::win::ax::WinAx::new(true)?;
+                let mut input = crate::win::input::WinInput::default();
+                let live = || permission.authorizes(target) && capture_token_current(&epoch, token);
+                let mut verified = 0;
+                let mut unchecked = 0;
+                let mut problem = None;
+                for (index, step) in plan.steps.iter().enumerate() {
+                    if !live() {
+                        return Err("Computer task stopped or control permission was revoked.".into());
                     }
-                    StepAction::Key(key) => {
-                        let key = key.name();
-                        input.post(&[PlannedEvent::KeyDown { key:key.into() }, PlannedEvent::KeyUp { key:key.into() }], Mode::Background, Some(target))?.to_string()
+                    let text = format!("Step {} of {}: {}", index + 1, plan.steps.len(), step.reason);
+                    let _ = worker_tx.send(Reply::ComputerProgress(token, text));
+                    wake();
+                    let what = step_description(step, &elements);
+                    match run_step(&mut ax, &mut input, target, hwnd, step, &elements, &live) {
+                        Ok(Outcome::Verified) => {
+                            verified += 1;
+                            task.done.push(format!("Done and verified: {what}"));
+                        }
+                        Ok(Outcome::Unchecked) => {
+                            unchecked += 1;
+                            task.done.push(format!("Sent, effect not observable: {what}"));
+                        }
+                        Ok(Outcome::Unverified) => {
+                            task.done.push(format!("Sent, but nothing visibly changed: {what}"));
+                            problem = Some(format!("The result of \"{what}\" could not be verified."));
+                            break;
+                        }
+                        Err(error) => {
+                            if !live() {
+                                return Err(error);
+                            }
+                            task.done.push(format!("Failed ({error}): {what}"));
+                            problem = Some(format!("\"{what}\" failed: {error}"));
+                            break;
+                        }
                     }
-                };
-                if !capture_token_current(&epoch, token) { return Err("Computer task stopped.".into()); }
-                thread::sleep(Duration::from_millis(250));
-                let (_, after) = read_computer_tree(&mut ax, target, hwnd)?;
-                let verified = match &step.action {
-                    StepAction::Type(text) => computer::find_revalidated_element(original, &after).is_ok_and(|e| e.value.as_deref().is_some_and(|v| v.contains(text.as_str()))),
-                    _ => before != after,
-                };
-                if !verified {
-                    return Ok(format!("Primus performed {completed} verified step(s). The last action ({outcome}) was sent, but its result could not be verified. The task stopped here."));
                 }
-            }
-            Ok(format!("Completed and verified all {} computer action(s) in the selected app.", plan.steps.len()))
-        })();
-        let _ = worker_tx.send(Reply::ComputerFinished(generation, token, result)); wake();
-    });
+                let mut report = format!("Verified {verified} of {} action(s).", plan.steps.len());
+                if unchecked > 0 {
+                    report.push_str(&format!(" {unchecked} could not be checked."));
+                }
+                if let Some(problem) = &problem {
+                    report.push(' ');
+                    report.push_str(problem);
+                }
+                if problem.is_none() && !plan.more {
+                    return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
+                }
+                task.round += 1;
+                task.unsure = problem.is_some();
+                if task.round >= computer::MAX_ROUNDS {
+                    report.push_str(" The task reached its limit and stopped here; check the app.");
+                    return Ok(Reply::ComputerFinished(generation, token, Ok(report)));
+                }
+                let text = "Looking at the app again to plan the next steps…".to_string();
+                let _ = worker_tx.send(Reply::ComputerProgress(token, text));
+                wake();
+                // A step may have opened a dialog that takes a moment to appear.
+                thread::sleep(Duration::from_millis(400));
+                let next = (|| {
+                    let now = current_window(target, target_hwnd, primus_pid)?;
+                    let (_, elements) = read_computer_tree(&mut ax, target, now.hwnd)?;
+                    if !live() {
+                        return Err("Computer task stopped.".to_string());
+                    }
+                    let prompt = computer_prompt(&task.instruction, &now.title, &elements)
+                        + &computer::continuation_note(&task.done);
+                    let plan = computer::parse_plan(&ask_model(&task.model, &task.key, prompt)?, &elements)?;
+                    Ok((now.hwnd.0 as isize, elements, plan))
+                })();
+                Ok(match next {
+                    Ok((hwnd, elements, plan)) if !plan.steps.is_empty() => Reply::ComputerPlanned {
+                        generation,
+                        token,
+                        target,
+                        target_hwnd: hwnd,
+                        elements,
+                        task: task.clone(),
+                        result: Ok(plan),
+                    },
+                    Ok((_, _, plan)) => {
+                        Reply::ComputerFinished(generation, token, Ok(format!("{report} {}", plan.summary)))
+                    }
+                    Err(error) => Reply::ComputerFinished(
+                        generation,
+                        token,
+                        Ok(format!("{report} I could not plan the next steps: {error}")),
+                    ),
+                })
+            })();
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(error) => Reply::ComputerFinished(generation, token, Err(error)),
+            };
+            let _ = worker_tx.send(reply);
+            wake();
+        });
     if launched.is_err() {
         let _ = tx.send(Reply::ComputerFinished(
             generation,
@@ -960,6 +1182,7 @@ fn drain(app: &mut App, hwnd: HWND) {
                 target,
                 target_hwnd,
                 elements,
+                task,
                 result,
             } => {
                 if token != app.capture_epoch.load(Ordering::SeqCst) {
@@ -967,7 +1190,11 @@ fn drain(app: &mut App, hwnd: HWND) {
                 }
                 match result {
                     Ok(plan) => {
+                        // Each plan is authorized on its own.
+                        app.control_permission.revoke();
+                        app.control_executing = false;
                         app.pending_plan = Some(PendingPlan {
+                            task,
                             generation,
                             token,
                             target,
@@ -1248,12 +1475,12 @@ fn approve_computer_inspection(hwnd: HWND) {
     refresh_orb();
     let disclosure = if pending.target_hwnd == 0 {
         format!(
-            "To find the right app, Primus may send Gemini the titles of your open windows, and the accessible controls and visible text of up to {} of them, with your instruction. Password fields are excluded. No screen capture is used. Continue?",
+            "To find the right app, Primus may send Gemini the titles of your open windows, and the accessible controls and visible text of up to {} of them, with your instruction, and again if the task needs more steps. Password fields are excluded. No screen capture is used. Continue?",
             computer::MAX_CANDIDATES
         )
     } else {
         format!(
-            "Primus will inspect accessible controls and visible text in {name}, then send that UI information and your instruction to Gemini to prepare a plan. Password fields and their contents are excluded. No screen capture is used. Continue?"
+            "Primus will inspect accessible controls and visible text in {name}, then send that UI information and your instruction to Gemini to prepare a plan, and again if the task needs more steps. Password fields and their contents are excluded. No screen capture is used. Continue?"
         )
     };
     let approved = unsafe {
@@ -1321,6 +1548,13 @@ fn with_chat_busy() -> bool {
     busy
 }
 
+fn shorten(text: &str) -> String {
+    match text.char_indices().nth(160) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.into(),
+    }
+}
+
 fn step_description(step: &computer::Step, elements: &[freefall_client_core::protocol::AxElement]) -> String {
     let target = elements.iter().find(|e| e.n == Some(step.element));
     let label = target
@@ -1329,7 +1563,9 @@ fn step_description(step: &computer::Step, elements: &[freefall_client_core::pro
     let action = match &step.action {
         StepAction::Press => format!("click {label:?}"),
         StepAction::Focus => format!("focus {label:?}"),
-        StepAction::Type(text) => format!("type {} character(s) into {label:?}", text.chars().count()),
+        StepAction::Type(text) => format!("type {:?} into {label:?}", shorten(text)),
+        StepAction::Select(text) => format!("select {:?} in {label:?}", shorten(text)),
+        StepAction::Shortcut(s) => format!("press {} in {label:?}", s.name()),
         StepAction::Scroll { direction, notches } => format!("scroll {direction:?} {notches} notch(es) at {label:?}"),
         StepAction::Key(key) => format!("press {key:?}"),
     };
@@ -1352,8 +1588,14 @@ fn approve_computer_plan(hwnd: HWND) {
         .map(|step| step_description(step, &pending.elements))
         .collect::<Vec<_>>()
         .join("\n");
+    let image = crate::win::probe::image_path(pending.target.pid).unwrap_or_default();
+    let warning = match (pending.task.unsure, pending.task.round) {
+        (true, _) => "The last step could not be confirmed. Check the app first, so that nothing is done twice.\n\n",
+        (false, 0) => "",
+        (false, _) => "These are the next steps of the same task.\n\n",
+    };
     let prompt = format!(
-        "App: {}\n\nGemini proposes this task in {} step(s):\n{}\n\n{}\n\nAllow Primus to interact with this app for this task? You can stop it at any time.",
+        "{warning}App: {}\n\nGemini proposes this task in {} step(s):\n{}\n\n{}\n\nAllow Primus to interact with this app for this task? You can stop it at any time.",
         crate::win::probe::title(pending.target_hwnd),
         pending.plan.steps.len(),
         pending.plan.summary,
@@ -1374,7 +1616,7 @@ fn approve_computer_plan(hwnd: HWND) {
             .plan
             .steps
             .iter()
-            .filter(|step| computer::consequential_step(step, &pending.elements))
+            .filter(|step| computer::consequential_step(step, &pending.elements, &image))
         {
             let question = format!(
                 "This step may have an important effect:\n\n{}\n\nAllow this consequential action?",
@@ -1410,7 +1652,11 @@ fn approve_computer_plan(hwnd: HWND) {
                 app,
                 hwnd,
                 pending.generation,
-                "Computer-control plan canceled. No actions were performed.".into(),
+                if pending.task.round == 0 {
+                    "Computer-control plan canceled. No actions were performed.".into()
+                } else {
+                    format!("Stopped. Earlier in this task: {}", pending.task.done.join("; "))
+                },
             )
         });
         refresh_orb();
@@ -1423,7 +1669,12 @@ fn approve_computer_plan(hwnd: HWND) {
             app.control_awaiting = false;
             app.control_executing = true;
             app.control_target_name = Some(crate::win::probe::title(pending.target_hwnd));
-            launched = Some((app.tx.clone(), app.capture_epoch.clone(), app.control_permission));
+            launched = Some((
+                app.tx.clone(),
+                app.capture_epoch.clone(),
+                app.control_permission,
+                crate::win::probe::pid_of(hwnd),
+            ));
             emit(
                 app,
                 &serde_json::json!({"type":"notice","text":"Computer-control permission granted for this task only. Working through the approved steps…"}),
@@ -1431,19 +1682,8 @@ fn approve_computer_plan(hwnd: HWND) {
             emit(app, &desktop_state(app));
         }
     });
-    if let Some((tx, epoch, permission)) = launched {
-        execute_computer_plan(
-            tx,
-            epoch,
-            hwnd,
-            pending.generation,
-            pending.token,
-            pending.target,
-            permission,
-            pending.target_hwnd,
-            pending.elements,
-            pending.plan,
-        );
+    if let Some((tx, epoch, permission, primus_pid)) = launched {
+        execute_computer_plan(tx, epoch, hwnd, pending, permission, primus_pid);
     }
     refresh_orb();
 }
