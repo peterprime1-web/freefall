@@ -76,6 +76,7 @@ dialog{max-height:92vh;overflow-y:auto;border:1px solid var(--line);border-radiu
 dialog::backdrop{background:rgba(0,0,0,.45)}
 dialog h2{margin:0 0 12px;font-size:18px}
 dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
+#folder-list{padding-left:18px;overflow-wrap:anywhere}
 .row{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
 .primary,.primary:hover{background:var(--accent);color:#fff}
 #toast{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 16px;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:90vw;z-index:5}
@@ -88,6 +89,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   <button class="wide" id="new"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat</button>
   <input id="search" placeholder="Search chats" aria-label="Search chats">
   <nav id="list" aria-label="Chat history"></nav>
+  <button class="wide" id="open-folders"><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>Folders</button>
   <button class="wide" id="open-settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Settings</button>
 </aside>
 <main>
@@ -136,6 +138,18 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       <button type="button" id="s-remove">Remove key</button>
       <button value="cancel">Cancel</button>
       <button value="ok" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="folders">
+  <form method="dialog">
+    <h2>Folders Primus may use</h2>
+    <div class="fine">Primus searches, reads and changes files only inside these. To answer, it sends Gemini file names and the relevant parts of documents, only when you ask. Moving, renaming, copying and deleting always ask first.</div>
+    <ul id="folder-list"></ul>
+    <div class="fine">Try: "Find the PDF I downloaded yesterday", "Summarise my biology notes", "Organise these files by year and type", "Undo the last file change".</div>
+    <div class="row">
+      <button type="button" id="folder-add">Add folder</button>
+      <button value="ok" class="primary">Done</button>
     </div>
   </form>
 </dialog>
@@ -339,6 +353,17 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     };
     d.showModal();
   }
+  function showFolders(folders) {
+    const rows = folders.map((path, index) => {
+      const row = el("li", "", path + " "), remove = el("button", "", "Remove");
+      remove.type = "button";
+      remove.onclick = () => post({type: "removeFolder", index});
+      row.append(remove);
+      return row;
+    });
+    if (!rows.length) rows.push(el("li", "", "None yet."));
+    $("folder-list").replaceChildren(...rows);
+  }
   function updateAuthorization() {
     const seconds = Number(desktop.authorizationRemaining || 0);
     $("s-auth-status").textContent = seconds > 0 ? `Temporary authorization active: ${Math.ceil(seconds / 60)} minute(s) remaining. Captures occur only after you ask.` : "No temporary authorization. Primus asks before each capture.";
@@ -375,12 +400,15 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       if ([...select.options].some(o => o.value === selected)) select.value = selected;
       if ((!m.apps || !m.apps.length) && select.dataset.asked) toast("No supported open app windows found. Open an app and refresh the list.");
     }
+    else if (m.type === "folders") showFolders(m.folders || []);
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
 
   $("new").onclick = () => { post({type: "new"}); $("input").focus(); };
   $("search").oninput = e => post({type: "search", term: e.target.value});
   $("open-settings").onclick = openSettings;
+  $("open-folders").onclick = () => { post({type: "folders"}); $("folders").showModal(); };
+  $("folder-add").onclick = () => post({type: "addFolder"});
   $("s-hotkey").onkeydown = e => {
     if (e.key === "Tab" || e.key === "Escape") return;
     e.preventDefault();
