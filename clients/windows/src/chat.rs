@@ -11,6 +11,10 @@ pub trait Host {
     fn save_key(&mut self, key: &str) -> Result<(), String>;
     fn remove_key(&mut self);
     fn save_model(&mut self, model: &str) -> Result<(), String>;
+    /// Whether this message is a request about files in an allowed folder.
+    fn wants_files(&self, _text: &str) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,6 +44,15 @@ pub enum Action {
         key: String,
         instruction: String,
         target_hwnd: isize,
+    },
+    /// A request about files in the allowed folders. `turns` answers it as
+    /// ordinary chat if it turns out not to be one.
+    Files {
+        generation: u64,
+        model: String,
+        key: String,
+        instruction: String,
+        turns: Vec<(String, String)>,
     },
     /// Stop the running provider request.
     Cancel,
@@ -176,6 +189,15 @@ impl Chat {
     }
 
     /// A request answered on this computer: both sides are kept in history.
+    /// Adds a report to the conversation outside any running request.
+    pub fn report(&mut self, reply: &str, host: &dyn Host) -> Vec<Action> {
+        if let (Some(db), Some(id)) = (&self.store, &self.active) {
+            let _ = db.save_message(id, "assistant", reply);
+        }
+        self.turns.push(("assistant".into(), reply.into()));
+        vec![self.state(host)]
+    }
+
     pub fn answered(&mut self, text: &str, reply: &str, host: &dyn Host) -> Vec<Action> {
         if self.active.is_none() {
             self.active = self.store.as_ref().and_then(|db| db.create().ok()).map(|c| c.id);
@@ -211,11 +233,21 @@ impl Chat {
         vec![
             Action::Emit(json!({"type":"accepted"})),
             self.state(host),
-            Action::Generate {
-                generation: self.generation,
-                model: self.model.clone(),
-                key,
-                turns: self.turns.clone(),
+            if host.wants_files(text) {
+                Action::Files {
+                    generation: self.generation,
+                    model: self.model.clone(),
+                    key,
+                    instruction: text.into(),
+                    turns: self.turns.clone(),
+                }
+            } else {
+                Action::Generate {
+                    generation: self.generation,
+                    model: self.model.clone(),
+                    key,
+                    turns: self.turns.clone(),
+                }
             },
         ]
     }
@@ -495,6 +527,32 @@ mod tests {
             matches!(out.last(),Some(Action::InspectScreen{turns,..}) if turns.last().is_some_and(|t|t.1=="What's on my screen?"))
         );
         assert_eq!(stored(&c), ["What's on my screen?"]);
+    }
+
+    #[test]
+    fn file_requests_go_to_the_file_assistant_only_with_an_allowed_folder() {
+        struct Folders(bool);
+        impl Host for Folders {
+            fn api_key(&self) -> Option<String> {
+                Some("k".into())
+            }
+            fn save_key(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn remove_key(&mut self) {}
+            fn save_model(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn wants_files(&self, text: &str) -> bool {
+                self.0 && crate::files::plan::file_request(text)
+            }
+        }
+        let send = |folders| {
+            let mut chat = Chat::new(None, "m".into());
+            chat.handle(r#"{"type":"send","text":"find my notes"}"#, &mut Folders(folders))
+        };
+        assert!(matches!(send(true).last(), Some(Action::Files { .. })));
+        assert!(matches!(send(false).last(), Some(Action::Generate { .. })));
     }
 
     #[test]

@@ -6,6 +6,12 @@ use crate::chat::{Action, Chat, Host, valid_model};
 use crate::computer::{self, ControlPermission, Plan as ComputerPlan, Scroll, StepAction};
 use crate::conversation::Store;
 use crate::desktop::{self, CaptureDuration, Facts, Hotkey, Orb, Settings, Shortcut};
+use crate::file_host::{self, FileHost, Note, RecycleBin};
+use crate::files::{
+    access::{self, Access},
+    assistant::{Memory, Session},
+    plan,
+};
 use crate::floating::{self, SystemKeys};
 use crate::launcher;
 use crate::provider::ImageInput;
@@ -66,6 +72,7 @@ static ROUTE: std::sync::Mutex<Option<(serde_json::Value, String, bool)>> = std:
 const CONTROL_TIMER: usize = 4;
 /// The task waiting for its app to open: `(task, window, from_prompt)`.
 static CHAIN: std::sync::Mutex<Option<(String, Option<isize>, bool)>> = std::sync::Mutex::new(None);
+const WM_ADD_FOLDER: u32 = WM_APP + 10;
 const ERROR_TIMER: usize = 2;
 const AUTH_TIMER: usize = 3;
 const PROMPT_SIZE: (i32, i32) = (420, 230);
@@ -103,6 +110,17 @@ enum Reply {
         result: Result<ComputerPlan, String>,
     },
     ComputerProgress(u64, String),
+    /// A file request ended. No reply means it was ordinary chat after all.
+    FilesDone {
+        generation: u64,
+        token: u64,
+        model: String,
+        key: String,
+        turns: Vec<(String, String)>,
+        memory: Memory,
+        changed: bool,
+        result: Result<Option<String>, String>,
+    },
     ComputerFinished(u64, u64, Result<String, String>),
 }
 
@@ -153,6 +171,8 @@ struct App {
     pending_computer: Option<PendingComputer>,
     pending_plan: Option<PendingPlan>,
     control_executing: bool,
+    /// What the last file request left for the next, as "them".
+    files_memory: Memory,
     shortcut: Shortcut,
     /// Why the shortcut is not working, shown in Settings.
     shortcut_error: Option<String>,
@@ -189,6 +209,9 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     // Never dropped: releasing web view objects while the thread is torn down
     // can hang the process, which then blocks the next launch.
+    /// Files were listed, or a question asked, in this conversation.
+    static FILES_OPEN: Cell<bool> = const { Cell::new(false) };
+    static FILES_ASKED: Cell<bool> = const { Cell::new(false) };
     static UI: OnceCell<ManuallyDrop<Ui>> = const { OnceCell::new() };
     static APPROVING: Cell<bool> = const { Cell::new(false) };
     static CONTROL_APPROVING: Cell<bool> = const { Cell::new(false) };
@@ -314,6 +337,128 @@ impl Host for Windows {
         settings.model = Some(model.into());
         save_settings(&settings)
     }
+    fn wants_files(&self, text: &str) -> bool {
+        (plan::file_request(text) || (FILES_OPEN.get() && plan::follow_up(text)) || FILES_ASKED.get())
+            && !allowed_folders().roots().is_empty()
+    }
+}
+
+/// "Them" never carries over to another conversation or folder list.
+fn forget_files(app: &mut App) {
+    app.files_memory = Memory::default();
+    FILES_OPEN.set(false);
+    FILES_ASKED.set(false);
+}
+
+fn folders_file() -> Option<PathBuf> {
+    local_dir().map(|d| d.join("folders.json"))
+}
+
+/// Read each time, so removing a folder applies at once.
+fn allowed_folders() -> Access {
+    folders_file().map(|f| Access::load(&f)).unwrap_or_default()
+}
+
+fn folder_list() -> serde_json::Value {
+    let folders: Vec<String> = allowed_folders().roots().iter().map(|r| access::display(r)).collect();
+    serde_json::json!({"type":"folders","folders":folders})
+}
+
+/// Runs on the UI thread, outside any web view callback.
+fn add_folder(hwnd: HWND) {
+    let Some(folder) = file_host::pick_folder(hwnd) else {
+        return;
+    };
+    let mut allowed = allowed_folders();
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let result = allowed.add(&folder, home.as_deref()).and_then(|()| {
+        let file = folders_file().ok_or("Could not find the application data folder.")?;
+        allowed.save(&file)
+    });
+    with_app(|app| {
+        if let Err(error) = result {
+            emit(app, &serde_json::json!({"type":"notice","text":error}));
+        }
+        emit(app, &folder_list());
+    });
+}
+
+fn run_files(
+    app: &App,
+    hwnd: HWND,
+    generation: u64,
+    model: String,
+    key: String,
+    instruction: String,
+    turns: Vec<(String, String)>,
+) {
+    let window = hwnd.0 as usize;
+    let wake = move || unsafe {
+        let _ = PostMessageW(Some(HWND(window as *mut _)), WM_PROVIDER, WPARAM(0), LPARAM(0));
+    };
+    let tx = app.tx.clone();
+    let epoch = app.capture_epoch.clone();
+    let token = epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let mut memory = app.files_memory.clone();
+    let worker_tx = tx.clone();
+    let launched = thread::Builder::new().name("primus-files".into()).spawn(move || {
+        let mut changed = false;
+        let result = (|| {
+            // COM, for the Recycle Bin.
+            crate::win::init()?;
+            let dir = local_dir().ok_or("Could not find the application data folder.")?;
+            let access = allowed_folders();
+            let ask = |prompt: String| ask_model(&model, &key, prompt);
+            let note = |note: Note| {
+                let reply = match note {
+                    Note::Progress(text) => Reply::ComputerProgress(token, text),
+                    Note::Show(text) => Reply::Delta(generation, text),
+                };
+                let _ = worker_tx.send(reply);
+                wake();
+            };
+            let host = FileHost {
+                epoch,
+                token,
+                ask: &ask,
+                note: &note,
+            };
+            let now = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let mut session = Session {
+                access: &access,
+                host: &host,
+                trash: &RecycleBin,
+                journal: &dir.join("file-history.json"),
+                now,
+                offset: file_host::utc_offset(),
+                memory: &mut memory,
+                changed: false,
+            };
+            let result = session.run(&instruction);
+            changed = session.changed;
+            result
+        })();
+        let _ = worker_tx.send(Reply::FilesDone {
+            generation,
+            token,
+            model,
+            key,
+            turns,
+            memory,
+            changed,
+            result,
+        });
+        wake();
+    });
+    if launched.is_err() {
+        let _ = tx.send(Reply::Finished(
+            generation,
+            Some("Could not start the file worker.".into()),
+        ));
+        wake();
+    }
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -401,6 +546,13 @@ fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
                 key,
                 turns,
             } => generate(app.tx.clone(), hwnd, generation, model, key, turns),
+            Action::Files {
+                generation,
+                model,
+                key,
+                instruction,
+                turns,
+            } => run_files(app, hwnd, generation, model, key, instruction, turns),
             Action::PlanComputer {
                 generation,
                 model,
@@ -667,7 +819,7 @@ fn ask_model(model: &str, key: &str, prompt: String) -> Result<String, String> {
     })?;
     match failed {
         Some(error) => Err(error),
-        None if !complete => Err("Gemini ended before returning a computer plan.".into()),
+        None if !complete => Err("Gemini ended before completing its reply.".into()),
         None => Ok(raw),
     }
 }
@@ -1309,6 +1461,42 @@ fn drain(app: &mut App, hwnd: HWND) {
                     continue;
                 }
                 vec![Action::Emit(serde_json::json!({"type":"notice","text":text}))]
+            }
+            Reply::FilesDone {
+                generation,
+                token,
+                model,
+                key,
+                turns,
+                memory,
+                changed,
+                result,
+            } => {
+                if token != app.capture_epoch.load(Ordering::SeqCst) {
+                    // Stopped, but what already happened must still be told.
+                    if let Ok(Some(text)) = result
+                        && changed
+                    {
+                        let actions = app.chat.report(&format!("Stopped part way. {text}"), &app.host);
+                        perform(app, hwnd, actions);
+                    }
+                    continue;
+                }
+                FILES_OPEN.set(!memory.files.is_empty());
+                FILES_ASKED.set(memory.question.is_some());
+                app.files_memory = memory;
+                match result {
+                    Ok(None) => {
+                        generate_request(app.tx.clone(), hwnd, generation, model, key, turns, None, None);
+                        continue;
+                    }
+                    // A problem with the files is an answer, not a Gemini error.
+                    Ok(Some(text)) | Err(text) => {
+                        let mut actions = app.chat.delta(generation, &text);
+                        actions.extend(app.chat.finished(generation, None, &app.host));
+                        actions
+                    }
+                }
             }
             Reply::ComputerFinished(generation, token, result) => {
                 if token != app.capture_epoch.load(Ordering::SeqCst) {
@@ -2254,7 +2442,7 @@ fn open_then(hwnd: HWND, text: &str, one: usize, task: String, blank: bool, from
     with_app(|app| {
         emit(
             app,
-            &serde_json::json!({"type":"notice","text":format!("Opening {app_name}, then doing the rest???")}),
+            &serde_json::json!({"type":"notice","text":format!("Opening {app_name}, then doing the rest…")}),
         )
     });
     let window = hwnd.0 as usize;
@@ -2315,7 +2503,7 @@ fn routed(hwnd: HWND, request: &serde_json::Value, from_prompt: bool) -> bool {
     with_app(|app| {
         emit(
             app,
-            &serde_json::json!({"type":"notice","text":"Working out what you need???"}),
+            &serde_json::json!({"type":"notice","text":"Working out what you need…"}),
         )
     });
     let model = load_model();
@@ -2408,7 +2596,15 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
     if matches!(kind, "send" | "computer") && launched(hwnd, text, from_prompt) {
         return;
     }
-    if matches!(kind, "send" | "computer") && routed(hwnd, &request, from_prompt) {
+    // The floating prompt starts a new conversation each time.
+    if matches!(kind, "new" | "open" | "delete") || (kind == "send" && from_prompt) {
+        with_app(forget_files);
+    }
+    // A file request is never handed to the model that opens apps.
+    if matches!(kind, "send" | "computer")
+        && !(kind == "send" && Windows.wants_files(text))
+        && routed(hwnd, &request, from_prompt)
+    {
         return;
     }
     match kind {
@@ -2455,6 +2651,29 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
             });
             open_main();
         }
+        "folders" if !from_prompt => with_app(|app| emit(app, &folder_list())),
+        // Posted: a modal box must not open inside the page's callback.
+        "addFolder" if !from_prompt => {
+            // SAFETY: our own window.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_ADD_FOLDER, WPARAM(0), LPARAM(0)) };
+        }
+        "removeFolder" if !from_prompt => with_app(|app| {
+            // Whatever is running may be using the folder.
+            let stopped = app.chat.handle(r#"{"type":"stop"}"#, &mut app.host);
+            perform(app, hwnd, stopped);
+            let mut allowed = allowed_folders();
+            if let Some(index) = request["index"].as_u64() {
+                allowed.remove(index as usize);
+            }
+            if folders_file().is_none_or(|f| allowed.save(&f).is_err()) {
+                emit(
+                    app,
+                    &serde_json::json!({"type":"notice","text":"Could not save the folder list."}),
+                );
+            }
+            forget_files(app);
+            emit(app, &folder_list());
+        }),
         "cancel" if from_prompt => dismiss_prompt(hwnd),
         "desktop" if !from_prompt => change_desktop(hwnd, &request),
         "ready" if !from_prompt => with_app(|app| {
@@ -2569,6 +2788,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = unsafe { KillTimer(Some(h), CONTROL_TIMER) };
             }
         }
+        WM_ADD_FOLDER => add_folder(h),
         WM_SHOW_MAIN => open_main(),
         WM_HOTKEY if w.0 as i32 == floating::HOTKEY_ID => activate(h),
         floating::WM_ORB => match w.0 {
@@ -2894,6 +3114,7 @@ fn start() -> Result<(), String> {
                 pending_computer: None,
                 pending_plan: None,
                 control_executing: false,
+                files_memory: Memory::default(),
                 shortcut,
                 shortcut_error: shortcut_error.clone(),
                 paused: false,

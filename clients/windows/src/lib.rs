@@ -26,6 +26,9 @@ pub mod chat;
 pub mod computer;
 pub mod conversation;
 pub mod desktop;
+#[cfg(windows)]
+mod file_host;
+pub mod files;
 pub mod frame;
 pub mod hooks;
 pub mod keys;

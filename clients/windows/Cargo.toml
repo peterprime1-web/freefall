@@ -28,8 +28,10 @@ path = "src/bin/primus.rs"
 
 [dependencies]
 freefall-client-core.workspace = true
+pdf-extract = "=0.12.1"
 rusqlite.workspace = true
 serde_json.workspace = true
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 
 # Microsoft's own projection of the Windows API, pinned exactly (Cargo.lock
 # holds every transitive crate with its checksum). Only the features used.
@@ -43,6 +45,12 @@ features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Data_Pdf",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -61,6 +69,7 @@ features = [
     "Win32_System_Ole",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
