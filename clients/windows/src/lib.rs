@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod keys;
 pub mod launcher;
 pub mod popups;
+pub mod tasks;
 pub mod uia;
 pub mod voice;
 pub mod winlist;
@@ -47,6 +48,8 @@ pub mod provider;
 pub mod screen_permission;
 #[cfg(windows)]
 pub mod shell;
+#[cfg(windows)]
+mod task_host;
 #[cfg(windows)]
 mod voice_host;
 #[cfg(windows)]

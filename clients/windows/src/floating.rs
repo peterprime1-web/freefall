@@ -18,6 +18,8 @@ pub const WM_ORB: u32 = WM_APP + 2;
 pub const ORB_CLICK: usize = 1;
 pub const ORB_MENU: usize = 2;
 pub const ORB_MOVED: usize = 3;
+/// The microphone button on the orb.
+pub const ORB_TALK: usize = 4;
 pub const WM_TRAY: u32 = WM_APP + 3;
 pub const HOTKEY_ID: i32 = 1;
 
@@ -204,6 +206,10 @@ fn bitmap_info(size: i32) -> BITMAPINFO {
 /// A 32-bit bitmap holding the orb.
 fn orb_bitmap(state: Orb, t: f32, size: i32) -> Option<HBITMAP> {
     let mut pixels = desktop::orb_pixels(state, t, size as usize);
+    // Not on the tray icon, which is too small to hold a button.
+    if size >= ORB_SIZE {
+        desktop::talk_badge(&mut pixels, size as usize, MIC.get());
+    }
     if MIC.get() {
         desktop::mic_dot(&mut pixels, size as usize);
     }
@@ -290,7 +296,9 @@ extern "system" fn orb_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     place_orb(h, Some(position(h)));
                     tell_owner(ORB_MOVED);
                 } else {
-                    tell_owner(ORB_CLICK);
+                    let (x, y) = (l.0 as i16 as i32, (l.0 >> 16) as i16 as i32);
+                    let talk = desktop::on_talk_button(x, y, scaled(h, ORB_SIZE) as usize);
+                    tell_owner(if talk { ORB_TALK } else { ORB_CLICK });
                 }
             }
         }

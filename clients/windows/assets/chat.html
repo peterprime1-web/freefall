@@ -70,8 +70,8 @@ textarea{flex:1;font:inherit;color:inherit;background:none;border:0;outline:none
 #computer-target{width:auto;max-width:190px;min-width:126px;padding:8px 9px;font-size:13px}
 #computer-target-refresh{border:1px solid var(--line);background:var(--bg);color:var(--dim);padding:8px 10px;white-space:nowrap}
 #computer-target-refresh:hover{color:var(--text);background:var(--hover)}
-.computer-row{display:flex;align-items:center;gap:8px;margin-bottom:8px}
-.computer-row .fine{margin:0;text-align:left;flex:1}
+.computer-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px}
+.computer-row .fine{margin:0;text-align:left;flex:1 1 220px}
 #voice-bar{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:13px;color:var(--dim)}
 #voice-bar .light{width:10px;height:10px;border-radius:50%;background:var(--line);flex:none}
 #voice-bar.mic .light{background:#ff3b30;animation:pulse 1s infinite alternate}
@@ -87,6 +87,26 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
 .row{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
 .primary,.primary:hover{background:var(--accent);color:#fff}
 #toast{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--card);border:1px solid var(--line);border-radius:12px;padding:8px 16px;box-shadow:0 6px 20px rgba(0,0,0,.18);max-width:90vw;z-index:5}
+#tasks{width:360px;flex:none;display:flex;flex-direction:column;gap:10px;padding:12px;background:var(--side);border-left:1px solid var(--line);min-height:0}
+#tasks h2{margin:0;font-size:17px;flex:1}
+.task-head{display:flex;align-items:center;gap:8px}
+#task-new{display:flex;gap:8px;align-items:flex-end}
+#task-text{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-height:60px}
+#task-new button,.task-actions button{border:1px solid var(--line);background:var(--bg)}
+#task-list{flex:1;overflow-y:auto;min-height:0}
+.task{border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:8px}
+.task>button{display:block;width:100%;text-align:left;border-radius:12px;padding:8px 12px}
+.task .title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.task .state{color:var(--dim);font-size:12px}
+.task .failed{color:#d9534f}
+.task .held{color:var(--accent);font-weight:600}
+.task progress{width:100%;height:6px;accent-color:var(--accent)}
+.task-detail{padding:0 12px 10px;font-size:13px;overflow-wrap:anywhere}
+.task-detail .fine{text-align:left;margin:4px 0}
+.task-detail .result,.task-detail .full{white-space:pre-wrap;margin:6px 0;max-height:300px;overflow-y:auto}
+.task-detail ol{padding-left:20px;margin:6px 0;color:var(--dim)}
+.task-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+@media (max-width:900px){#tasks{position:fixed;inset:0 0 0 auto;z-index:4;max-width:92vw}}
 @media (max-width:640px){aside{position:fixed;inset:0 auto 0 0;z-index:4}}
 </style>
 </head>
@@ -96,6 +116,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   <button class="wide" id="new"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat</button>
   <input id="search" placeholder="Search chats" aria-label="Search chats">
   <nav id="list" aria-label="Chat history"></nav>
+  <button class="wide" id="open-tasks"><svg viewBox="0 0 24 24"><path d="M4 6l2 2 3-3M4 17l2 2 3-3M13 7h7M13 18h7"/></svg><span id="tasks-label">Tasks</span></button>
   <button class="wide" id="open-folders"><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg>Folders</button>
   <button class="wide" id="open-settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>Settings</button>
 </aside>
@@ -127,6 +148,15 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <div class="fine">Screen questions ask before capture. An approved screenshot is sent to Gemini and not saved.</div>
   </footer>
 </main>
+<section id="tasks" aria-label="Task Manager" hidden>
+  <div class="task-head"><h2>Tasks</h2><button type="button" id="tasks-close" aria-label="Close Task Manager">&#10005;</button></div>
+  <form id="task-new">
+    <textarea id="task-text" rows="3" maxlength="2000" placeholder="Describe a task to run in the background" aria-label="New task"></textarea>
+    <button id="task-add">Add</button>
+  </form>
+  <div class="fine">Tasks can write, research, save new files to Documents\Primus and open apps (which asks first). They cannot delete or send anything.</div>
+  <div id="task-list" aria-live="polite"></div>
+</section>
 <div id="toast" role="status" hidden></div>
 <dialog id="settings">
   <form method="dialog">
@@ -466,6 +496,62 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-control-status").textContent = desktop.controlRemaining ? `Computer tasks approved for ${Math.ceil(desktop.controlRemaining / 60)} more minute(s).` : control ? `Control permission active for this task${desktop.controlTarget ? ` in ${desktop.controlTarget}` : ""}.` : "No computer-control permission is active.";
     $("s-control-revoke").hidden = !control;
   }
+  let tasks = [], openTask = null;
+  const STATES = {pending: "Pending", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled"};
+  const node = (tag, text, cls) => el(tag, cls || "", text);
+  function openTasks() {
+    $("tasks").hidden = false;
+    post({type: "task", action: "list"});
+    $("task-text").focus();
+  }
+  // Task text and results are only ever set as text, never parsed as HTML.
+  function showTasks() {
+    const held = tasks.filter(t => t.waiting).length;
+    const active = tasks.filter(t => t.state === "running" || (t.state === "pending" && !t.waiting)).length;
+    $("tasks-label").textContent = held ? `Tasks (${held} waiting for you)` : active ? `Tasks (${active} active)` : "Tasks";
+    const list = $("task-list");
+    if (!tasks.length) { list.replaceChildren(node("div", "No tasks yet.", "fine")); return; }
+    list.replaceChildren(...tasks.map(t => {
+      const card = node("div", undefined, "task"), head = node("button");
+      head.type = "button";
+      head.setAttribute("aria-expanded", String(openTask === t.id));
+      const status = t.waiting ? "Waiting for you" : `${STATES[t.state] || t.state}${t.state === "running" ? `, ${t.progress}%` : ""}`;
+      head.append(node("span", `#${t.id} ${t.description}`, "title"), node("span", status, "state" + (t.state === "failed" ? " failed" : t.waiting ? " held" : "")));
+      if (t.state === "running") {
+        const bar = node("progress"); bar.max = 100; bar.value = t.progress;
+        head.append(bar);
+      }
+      head.onclick = () => { openTask = openTask === t.id ? null : t.id; showTasks(); };
+      card.append(head);
+      if (openTask === t.id) card.append(taskDetail(t));
+      return card;
+    }));
+  }
+  function taskDetail(t) {
+    const d = node("div", undefined, "task-detail");
+    d.append(node("div", t.description, "full"), node("div", `Created ${new Date(t.created).toLocaleString()}`, "fine"));
+    if (t.note) d.append(node("div", t.note));
+    if (t.waiting) d.append(node("div", t.waiting));
+    if (t.steps && t.steps.length) {
+      const steps = node("ol");
+      for (const s of t.steps) steps.append(node("li", `${s.action}: ${s.detail}${s.output != null ? " (done)" : ""}`));
+      d.append(steps);
+    }
+    if (t.error) d.append(node("div", t.error, "result failed"));
+    if (t.result) d.append(node("div", t.result, "result"));
+    const actions = node("div", undefined, "task-actions");
+    const button = (label, run) => { const b = node("button", label); b.type = "button"; b.onclick = run; actions.append(b); };
+    const act = action => () => post({type: "task", action, id: t.id});
+    if (t.waiting) button("Allow", act("allow"));
+    if (t.state === "running" || t.state === "pending") button("Cancel task", act("cancel"));
+    else {
+      if (t.state !== "completed") button("Retry", act("retry"));
+      button("Remove", act("remove"));
+    }
+    if (t.result) button("Copy result", () => navigator.clipboard && navigator.clipboard.writeText(t.result));
+    d.append(actions);
+    return d;
+  }
   function send() {
     const text = sent = $("input").value;
     if (!state.busy && text.trim()) post({type: wantsScreen(text) ? "inspect" : "send", text});
@@ -498,6 +584,9 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "voice") { voice = m; showVoice(); }
     else if (m.type === "voiceDevices") { devices = m; fillDevices(); }
     else if (m.type === "folders") showFolders(m.folders || []);
+    else if (m.type === "tasks") { tasks = m.tasks || []; showTasks(); }
+    else if (m.type === "taskCreated") $("task-text").value = "";
+    else if (m.type === "openTasks") openTasks();
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
 
@@ -507,6 +596,16 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   $("new").onclick = () => { post({type: "new"}); $("input").focus(); };
   $("search").oninput = e => post({type: "search", term: e.target.value});
   $("open-settings").onclick = openSettings;
+  $("open-tasks").onclick = () => $("tasks").hidden ? openTasks() : ($("tasks").hidden = true);
+  $("tasks-close").onclick = () => { $("tasks").hidden = true; $("input").focus(); };
+  $("tasks").onkeydown = e => { if (e.key === "Escape") $("tasks-close").click(); };
+  $("task-new").onsubmit = e => {
+    e.preventDefault();
+    if ($("task-text").value.trim()) post({type: "task", action: "create", text: $("task-text").value});
+  };
+  $("task-text").onkeydown = e => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("task-new").requestSubmit(); }
+  };
   $("open-folders").onclick = () => { post({type: "folders"}); $("folders").showModal(); };
   $("folder-add").onclick = () => post({type: "addFolder"});
   $("s-hotkey").onkeydown = e => {
@@ -536,6 +635,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   composer();
   post({type: "ready"});
   post({type:"computerTargets"});
+  post({type: "task", action: "list"});
   $("input").focus();
 })();
 </script>

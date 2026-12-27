@@ -18,6 +18,8 @@ use crate::popups;
 use crate::provider::ImageInput;
 use crate::provider::{self, ChatMessage, ChatProvider, Event};
 use crate::screen_permission::ScreenPermission;
+use crate::task_host::TaskTools;
+use crate::tasks;
 use crate::voice::{
     self,
     commands::{self, Kind},
@@ -107,6 +109,9 @@ const END_TALK: usize = 10;
 const WAKE_WORD: usize = 11;
 const MUTE: usize = 12;
 const HUSH: usize = 13;
+const TASKS: usize = 14;
+/// A background task changed; sent by its worker thread.
+const WM_TASKS: u32 = WM_APP + 12;
 
 fn capture_token_current(epoch: &AtomicU64, token: u64) -> bool {
     epoch.load(Ordering::SeqCst) == token
@@ -220,6 +225,8 @@ struct App {
     /// A spoken request whose reply is being read out: the number of messages
     /// before it, and the reply length last passed on.
     voice_reply: Option<(usize, usize)>,
+    /// None if its database could not be opened.
+    tasks: Option<Arc<tasks::Manager>>,
     locked: bool,
 }
 
@@ -280,7 +287,8 @@ fn post(view: &View, value: &serde_json::Value) {
 fn emit(app: &App, value: &serde_json::Value) {
     with_ui(|ui| {
         post(&ui.main, value);
-        if app.from_prompt {
+        // A spoken request is also answered in the floating window, if open.
+        if app.from_prompt || (app.voice_reply.is_some() && visible(ui.prompt.hwnd)) {
             post(&ui.prompt, value);
         }
     });
@@ -390,6 +398,12 @@ fn voice_submit(hwnd: HWND) {
         Kind::Screen => "inspect",
         Kind::Computer => "computer",
     };
+    with_ui(|ui| {
+        if visible(ui.prompt.hwnd) {
+            post(&ui.prompt, &serde_json::json!({"type":"heard","text":text}));
+            grow_prompt_window(ui);
+        }
+    });
     let request = serde_json::json!({"type":kind,"text":text}).to_string();
     page_message(hwnd, &request, false);
     refresh_orb();
@@ -405,7 +419,12 @@ fn voice_notice(app: &mut App, hwnd: HWND, notice: Notice) -> Vec<Action> {
                 floating::show_orb(ui.orb, (app.settings.orb || microphone) && !app.capturing);
                 floating::set_microphone(hwnd, ui.orb, microphone);
             });
-            vec![Action::Emit(voice_status(app))]
+            let status = voice_status(app);
+            with_ui(|ui| {
+                post(&ui.main, &status);
+                post(&ui.prompt, &status);
+            });
+            vec![]
         }
         Notice::Submit(text) => {
             if let Ok(mut said) = SAID.lock() {
@@ -431,7 +450,16 @@ fn voice_notice(app: &mut App, hwnd: HWND, notice: Notice) -> Vec<Action> {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             vec![]
         }
-        Notice::Message(text) => vec![Action::Emit(serde_json::json!({"type":"notice","text":text}))],
+        Notice::Message(text) => {
+            let notice = serde_json::json!({"type":"notice","text":text});
+            with_ui(|ui| {
+                post(&ui.main, &notice);
+                if visible(ui.prompt.hwnd) {
+                    post(&ui.prompt, &notice);
+                }
+            });
+            vec![]
+        }
     }
 }
 
@@ -648,11 +676,124 @@ fn log(line: &str) {
     }
 }
 
-fn load_model() -> String {
+pub(crate) fn load_model() -> String {
     load_settings()
         .model
         .filter(|v| valid_model(v))
         .unwrap_or_else(|| "gemini-2.5-flash".into())
+}
+
+/// The stored Gemini key, for background tasks.
+pub(crate) fn api_key() -> Option<String> {
+    Windows.api_key()
+}
+
+pub(crate) fn web_search() -> bool {
+    load_settings().web_search
+}
+
+/// Opens one installed app for a background task, after the user allowed it.
+pub(crate) fn open_app_for_task(name: &str) -> Result<String, String> {
+    let apps = start_apps();
+    let names: Vec<String> = apps.iter().map(|a| a.0.clone()).collect();
+    match launcher::matches(&launcher::app_name(name), &names)[..] {
+        [one] => {
+            let (app, id) = &apps[one];
+            start_app(id, launcher::blank_word(name)).map_err(|e| format!("Could not open {app}: {e}"))?;
+            Ok(format!("Opened {app}."))
+        }
+        [] => Err(format!("No installed app is called {name}.")),
+        _ => Err(format!("More than one app matches {name}.")),
+    }
+}
+
+fn tasks_json(manager: &tasks::Manager) -> serde_json::Value {
+    match manager.list() {
+        Ok(list) => serde_json::json!({
+            "type":"tasks",
+            "tasks":list.iter().map(tasks::Task::to_json).collect::<Vec<_>>(),
+        }),
+        Err(e) => serde_json::json!({"type":"notice","text":e}),
+    }
+}
+
+/// Refreshes the Task Manager and says when a task has finished.
+fn tasks_changed() {
+    with_app(|app| {
+        let Some(manager) = app.tasks.clone() else { return };
+        with_ui(|ui| {
+            post(&ui.main, &tasks_json(&manager));
+            for done in manager.take_finished() {
+                let what: String = done.description.chars().take(60).collect();
+                let text = format!("Task {} {}: {what}", done.id, done.state.name());
+                post(&ui.main, &serde_json::json!({"type":"notice","text":text}));
+            }
+        });
+    });
+}
+
+/// A request from the Task Manager panel.
+fn task_request(request: &serde_json::Value) {
+    with_app(|app| {
+        let Some(manager) = app.tasks.clone() else {
+            emit(
+                app,
+                &serde_json::json!({"type":"notice","text":"The task list could not be opened. See startup.log."}),
+            );
+            return;
+        };
+        let id = request["id"].as_i64().unwrap_or_default();
+        let done = match request["action"].as_str().unwrap_or_default() {
+            "create" => manager.create(request["text"].as_str().unwrap_or_default()).map(|_| ()),
+            "cancel" => manager.cancel(id),
+            "allow" if app.control_executing => {
+                Err("Primus is controlling the computer. Allow this once it has finished.".into())
+            }
+            "allow" => manager.allow(id),
+            "retry" => manager.retry(id).map(|_| ()),
+            "remove" => manager.remove(id),
+            _ => Ok(()),
+        };
+        with_ui(|ui| {
+            post(&ui.main, &tasks_json(&manager));
+            if let Err(e) = done {
+                post(&ui.main, &serde_json::json!({"type":"notice","text":e}));
+            } else if request["action"] == "create" {
+                post(&ui.main, &serde_json::json!({"type":"taskCreated"}));
+            }
+        });
+    });
+}
+
+/// "Task: ..." or "in the background, ..." in a message starts a task.
+fn background_task(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
+    let Some(description) = tasks::from_request(text) else {
+        return false;
+    };
+    let mut handled = false;
+    with_app(|app| {
+        let Some(manager) = app.tasks.clone() else { return };
+        if app.chat.is_busy() || app.capturing {
+            return;
+        }
+        let reply = match manager.create(&description) {
+            Ok(task) => format!(
+                "Task {} is queued. I will work on it in the background; open Tasks to follow it.",
+                task.id
+            ),
+            Err(e) => e,
+        };
+        app.from_prompt = from_prompt;
+        if from_prompt {
+            let actions = app.chat.handle(r#"{"type":"new"}"#, &mut app.host);
+            perform(app, hwnd, actions);
+            grow_prompt();
+        }
+        let actions = app.chat.answered(text, &reply, &app.host);
+        perform(app, hwnd, actions);
+        handled = true;
+    });
+    handled
 }
 
 fn perform(app: &mut App, hwnd: HWND, actions: Vec<Action>) {
@@ -1800,6 +1941,29 @@ fn drain(app: &mut App, hwnd: HWND) {
     }
 }
 
+/// The microphone button on the orb: starts listening, with the floating
+/// window to show what is heard and answered, or stops.
+fn orb_talk(hwnd: HWND) {
+    let (mut state, mut usable) = (VoiceState::Off, false);
+    with_app(|app| {
+        state = app.voice_state;
+        usable = !app.paused && !app.capturing && !APPROVING.get();
+    });
+    match state {
+        VoiceState::Speaking => voice_host::send(VoiceEvent::Hush),
+        VoiceState::Listening | VoiceState::FollowUp | VoiceState::Transcribing | VoiceState::Thinking => {
+            voice_host::send(VoiceEvent::End)
+        }
+        // A spoken request never answers an approval.
+        VoiceState::Confirming => {}
+        VoiceState::Off | VoiceState::Standby | VoiceState::MicUnavailable if usable => {
+            open_prompt(hwnd);
+            voice_host::send(VoiceEvent::Talk);
+        }
+        _ => {}
+    }
+}
+
 /// The shortcut or the orb.
 fn activate(hwnd: HWND) {
     let mut speaking = false;
@@ -1873,19 +2037,21 @@ fn open_prompt(hwnd: HWND) {
 }
 
 fn grow_prompt() {
-    with_ui(|ui| {
-        let at = floating::position(ui.prompt.hwnd);
-        let size = (
-            floating::scaled(ui.prompt.hwnd, PROMPT_SIZE.0),
-            floating::scaled(ui.prompt.hwnd, PROMPT_TALL),
-        );
-        let (x, y) = desktop::clamp(at, size, floating::work_area(at));
-        // SAFETY: our own window.
-        unsafe {
-            let _ = SetWindowPos(ui.prompt.hwnd, None, x, y, size.0, size.1, SWP_NOZORDER);
-        }
-        resize(ui.prompt.hwnd, &ui.prompt.controller);
-    });
+    with_ui(grow_prompt_window);
+}
+
+fn grow_prompt_window(ui: &Ui) {
+    let at = floating::position(ui.prompt.hwnd);
+    let size = (
+        floating::scaled(ui.prompt.hwnd, PROMPT_SIZE.0),
+        floating::scaled(ui.prompt.hwnd, PROMPT_TALL),
+    );
+    let (x, y) = desktop::clamp(at, size, floating::work_area(at));
+    // SAFETY: our own window.
+    unsafe {
+        let _ = SetWindowPos(ui.prompt.hwnd, None, x, y, size.0, size.1, SWP_NOZORDER);
+    }
+    resize(ui.prompt.hwnd, &ui.prompt.controller);
 }
 
 fn dismiss_prompt(hwnd: HWND) {
@@ -2586,6 +2752,7 @@ fn show_menu(hwnd: HWND) {
             (INSPECT, "Ask about screen", !paused),
             (7, "Revoke screen authorization", true),
             (8, "Stop computer task and revoke control", true),
+            (TASKS, "Task Manager", true),
             (SETTINGS, "Settings", true),
             (TOGGLE_ORB, if orb { "Hide orb" } else { "Show orb" }, true),
             (
@@ -2609,6 +2776,10 @@ fn show_menu(hwnd: HWND) {
                 open_prompt(hwnd);
                 with_ui(|ui| post(&ui.prompt, &serde_json::json!({"type":"askScreen"})));
             }
+        }
+        TASKS => {
+            open_main();
+            with_ui(|ui| post(&ui.main, &serde_json::json!({"type":"openTasks"})));
         }
         SETTINGS => {
             open_main();
@@ -3231,6 +3402,9 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
         let _ = unsafe { PostMessageW(Some(owner()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         return;
     }
+    if matches!(kind, "send" | "computer" | "inspect") && background_task(hwnd, text, from_prompt) {
+        return;
+    }
     if matches!(kind, "send" | "computer") && chained(hwnd, text, from_prompt) {
         return;
     }
@@ -3296,7 +3470,7 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
             });
             open_main();
         }
-        "voice" if !from_prompt => match request["action"].as_str().unwrap_or_default() {
+        "voice" => match request["action"].as_str().unwrap_or_default() {
             "talk" => voice_host::send(VoiceEvent::Talk),
             "end" => voice_host::send(VoiceEvent::End),
             "hush" => voice_host::send(VoiceEvent::Hush),
@@ -3312,6 +3486,7 @@ fn page_message(hwnd: HWND, message: &str, from_prompt: bool) {
                 }),
             );
         }),
+        "task" if !from_prompt => task_request(&request),
         "folders" if !from_prompt => with_app(|app| emit(app, &folder_list())),
         // Posted: a modal box must not open inside the page's callback.
         "addFolder" if !from_prompt => {
@@ -3375,6 +3550,13 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // SAFETY: our own window.
                 let _ = unsafe { ShowWindow(ui.prompt.hwnd, SW_HIDE) };
             });
+            // Outside the borrow: recording the interruption calls back here.
+            let mut tasks = None;
+            with_app(|app| tasks = app.tasks.take());
+            if let Some(tasks) = tasks {
+                tasks.shutdown();
+                provider::cancel_task();
+            }
             provider::cancel();
             // Outside the borrow: this waits for the microphone to close.
             let mut voice = None;
@@ -3439,6 +3621,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_CHAIN => continue_chain(h),
         WM_ROUTE => continue_route(h),
         WM_VOICE => voice_submit(h),
+        WM_TASKS => tasks_changed(),
         WM_SESSION_CHANGE if !is_prompt && (w.0 == SESSION_LOCK || w.0 == SESSION_UNLOCK) => {
             // A locked computer is not listened to.
             with_app(|app| {
@@ -3470,6 +3653,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         floating::WM_ORB => match w.0 {
             floating::ORB_CLICK => activate(h),
             floating::ORB_MENU => show_menu(h),
+            floating::ORB_TALK => orb_talk(h),
             floating::ORB_MOVED => with_app(|app| {
                 with_ui(|ui| app.settings.orb_position = Some(floating::position(ui.orb)));
                 app.settings.model = load_settings().model;
@@ -3685,6 +3869,22 @@ fn show_running() -> bool {
     }
 }
 
+/// The Task Manager, with its worker running.
+fn open_tasks(hwnd: HWND) -> Option<Arc<tasks::Manager>> {
+    let window = hwnd.0 as usize;
+    let changed = move || {
+        // SAFETY: posting to a closed window only fails.
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_TASKS, WPARAM(0), LPARAM(0)) };
+    };
+    let opened = local_dir()
+        .ok_or_else(|| "no settings folder".to_string())
+        .and_then(|d| tasks::store::Store::open(d.join("tasks.sqlite3")).map_err(|e| e.to_string()))
+        .and_then(|store| tasks::Manager::new(store, changed))
+        .map(Arc::new)
+        .and_then(|manager| manager.start(TaskTools).map(|()| manager).map_err(|e| e.to_string()));
+    opened.inspect_err(|e| log(&format!("tasks could not start: {e}"))).ok()
+}
+
 fn start() -> Result<(), String> {
     let fail = |e: windows::core::Error| e.to_string();
     // SAFETY: standard window setup on the UI thread.
@@ -3813,6 +4013,7 @@ fn start() -> Result<(), String> {
                 microphone: false,
                 voice_reply: None,
                 locked: false,
+                tasks: open_tasks(hwnd),
             })
         });
         main.view.NavigateToString(&HSTRING::from(PAGE)).map_err(fail)?;
