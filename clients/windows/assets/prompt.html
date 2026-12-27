@@ -21,12 +21,18 @@ textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(
 textarea:focus{border-color:var(--accent)}
 #answer{flex:1;min-height:0;overflow-y:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 #status{color:var(--dim);font-size:13px}
-footer{display:flex;gap:8px;margin-top:auto}
+footer{display:flex;gap:6px;margin-top:auto}
+footer button{white-space:nowrap;padding:5px 6px;font-size:13px}
+#talk{display:flex;align-items:center;margin:-4px 0 -4px auto;padding:5px 8px}
+#talk svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
+#talk.on{background:#ff3b30;border-color:#ff3b30;color:#fff}
 #cancel{margin-left:auto}
 </style>
 </head>
 <body>
-<header><i></i>Primus</header>
+<header><i></i>Primus
+  <button id="talk" title="Talk to Primus" aria-label="Talk to Primus" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+</header>
 <textarea id="input" placeholder="Ask anything" aria-label="Question"></textarea>
 <div id="status" role="status"></div>
 <div id="answer" aria-live="polite"></div>
@@ -53,8 +59,25 @@ footer{display:flex;gap:8px;margin-top:auto}
     post({type, text});
   }
   const wantsScreen = t => /\b(screen|display|webpage|website|this page|this error)\b/i.test(t) || /what (?:app|application) am i using/i.test(t);
+  // What the microphone is doing, shown in the status line.
+  const VOICE_TEXT = {listening: "Listening…", followup: "Listening for a follow-up…", transcribing: "Working out what you said…",
+    thinking: "Thinking…", speaking: "Speaking…", confirming: "Waiting for your click on screen.", unavailable: "Microphone unavailable."};
+  let talking = false;
+  function voice(m) {
+    talking = !["off", "standby", "unavailable"].includes(m.state);
+    const talk = $("talk");
+    talk.classList.toggle("on", talking && !!m.microphone);
+    talk.title = talking ? "Stop listening" : "Talk to Primus";
+    talk.setAttribute("aria-label", talk.title);
+    talk.setAttribute("aria-pressed", String(talking));
+    const text = VOICE_TEXT[m.state];
+    if (text) $("status").textContent = text;
+    else if (Object.values(VOICE_TEXT).includes($("status").textContent)) $("status").textContent = "";
+  }
   function receive(m) {
-    if (m.type === "reset") { asked = false; partial = ""; $("input").value = ""; show("", ""); }
+    if (m.type === "voice") voice(m);
+    else if (m.type === "heard") { asked = true; partial = ""; show(`You said: ${m.text}`, ""); }
+    else if (m.type === "reset") { asked = false; partial = ""; $("input").value = ""; show("", ""); }
     else if (m.type === "open") $("input").focus();
     else if (m.type === "askScreen") $("inspect").click();
     else if (m.type === "notice") show(m.text);
@@ -70,6 +93,7 @@ footer{display:flex;gap:8px;margin-top:auto}
       if (last && last.role === "assistant") show("", last.content.replace(/\[([^\]\n]+)\]\(https:\/\/[^\s)]+\)/g, "$1"));
     }
   }
+  $("talk").onclick = () => post({type: "voice", action: talking ? "end" : "talk"});
   $("inspect").onclick = () => ask("inspect", "What's on my screen?");
   $("computer").onclick = () => $("input").value.trim() ? ask("computer", "") : show("Type what you want done first.");
   $("open").onclick = () => post({type: "openMain"});

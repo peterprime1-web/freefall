@@ -421,3 +421,29 @@ Check on a real Windows PC: open Word through Primus with a pop-up due; "open Wo
 ## Web search
 
 Chat replies can use Gemini's Google Search tool, with no browser opened; sources are listed under the answer. It is not used for screen captures, computer plans or file requests. Turn it off with "Search the web when answering" in Settings. Google may limit or charge for search on your API key. Google's terms require its Search Suggestions widget, which Primus does not yet render (it links the queries instead): sort that out before giving Primus to others.
+
+## Task Manager
+
+Tasks run on their own thread, one at a time and oldest first, while the chat
+stays usable. Add one in the **Tasks** panel (sidebar, or **Task Manager** in
+the tray and orb menu), or say or type "task: ..." or "in the background, ...".
+
+- A task is planned by Gemini into at most six typed steps: `think`, `search`,
+  `open` (an installed app, which asks first) and `save` (a new file in
+  Documents\Primus, never replacing one). Nothing runs commands, deletes, sends
+  or controls the mouse and keyboard; such tasks fail with the reason.
+- States: pending, running, completed, failed, cancelled. History is kept in
+  `%LOCALAPPDATA%\Primus\tasks.sqlite3`. **Remove** hides a finished task; it
+  does not erase it from that file.
+- After a restart, a task that was running is failed and never resumed; one that
+  was waiting its turn is held until you choose **Allow**. Approvals are not saved.
+- Each model call stops after three minutes, or at once when the task is cancelled.
+
+Code: `src/tasks/` (model, store, planner, manager) and `src/task_host.rs`. A
+new kind of step is an `Action` with its approval rule and a `Tools` method.
+
+## Talking from the floating button
+
+The orb has a microphone button at its lower right: it opens the floating window
+and starts listening, and pressed again it stops. The floating window has the
+same button, and shows what was heard and the reply.

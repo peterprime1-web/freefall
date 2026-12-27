@@ -432,6 +432,42 @@ pub fn mic_dot(pixels: &mut [u32], size: usize) {
     }
 }
 
+/// Centre and radius of the talk button on the orb, bottom right.
+fn talk_button(size: usize) -> (f32, f32) {
+    let radius = size as f32 * 0.19;
+    (size as f32 - radius - 1.0, radius)
+}
+
+/// Whether a click at `(x, y)` on an orb `size` pixels wide is on the talk button.
+pub fn on_talk_button(x: i32, y: i32, size: usize) -> bool {
+    let (centre, radius) = talk_button(size);
+    let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+    dx * dx + dy * dy <= (radius + 2.0) * (radius + 2.0)
+}
+
+/// Draws the talk button: a microphone on a disc, red while one is open.
+pub fn talk_badge(pixels: &mut [u32], size: usize, open: bool) {
+    let (centre, radius) = talk_button(size);
+    let disc: [f32; 3] = if open { [255.0, 59.0, 48.0] } else { [58.0, 60.0, 92.0] };
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = ((i % size) as f32 + 0.5, (i / size) as f32 + 0.5);
+        let cover = (radius - ((x - centre).powi(2) + (y - centre).powi(2)).sqrt() + 0.5).clamp(0.0, 1.0);
+        if cover == 0.0 {
+            continue;
+        }
+        // The microphone, in units of the radius.
+        let (u, v) = ((x - centre) / radius, (y - centre) / radius);
+        let capsule = u.hypot(v - v.clamp(-0.38, -0.06)) <= 0.22;
+        let ring = v >= -0.08 && (u.hypot(v + 0.08) - 0.44).abs() <= 0.09;
+        let stem = u.abs() <= 0.09 && (0.36..=0.66).contains(&v);
+        let colour = if capsule || ring || stem { [255.0; 3] } else { disc };
+        let under = *pixel;
+        let channel = |shift: u32| (under >> shift & 255) as f32 * (1.0 - cover);
+        let mix = |c: f32, shift: u32| ((c * cover + channel(shift)).round() as u32).min(255) << shift;
+        *pixel = mix(255.0, 24) | mix(colour[0], 16) | mix(colour[1], 8) | mix(colour[2], 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -561,6 +597,26 @@ mod tests {
         assert_eq!(clamp((500, -50), (56, 56), left), (-56, 0));
         let (x, y) = default_position(56, left);
         assert!(x >= left.0 && x + 56 <= left.2 && y + 56 <= left.3);
+    }
+
+    #[test]
+    fn the_talk_button_is_drawn_where_it_is_clicked() {
+        let plain = orb_pixels(Orb::Idle, 0.0, 60);
+        let mut pixels = plain.clone();
+        talk_badge(&mut pixels, 60, false);
+        let changed: Vec<usize> = (0..pixels.len()).filter(|&i| pixels[i] != plain[i]).collect();
+        assert!(!changed.is_empty());
+        assert!(
+            changed
+                .iter()
+                .all(|&i| on_talk_button((i % 60) as i32, (i / 60) as i32, 60))
+        );
+        // The middle of the orb still opens the prompt.
+        assert!(!on_talk_button(30, 30, 60));
+        assert!(pixels.iter().all(|p| {
+            let a = p >> 24;
+            (p >> 16 & 255) <= a && (p >> 8 & 255) <= a && (p & 255) <= a
+        }));
     }
 
     #[test]
