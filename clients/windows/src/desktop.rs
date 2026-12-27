@@ -1,6 +1,8 @@
 //! OS-neutral rules for the desktop presence: settings, the global shortcut,
 //! orb state, placement and pixels. `crate::floating` turns these into Win32.
 
+use crate::voice::{VoiceSettings, session::State as VoiceState};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub ctrl: bool,
@@ -164,7 +166,7 @@ impl CaptureDuration {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub model: Option<String>,
     pub hotkey: Hotkey,
@@ -172,7 +174,12 @@ pub struct Settings {
     pub orb_position: Option<(i32, i32)>,
     /// The shortcut and orb open the main window instead of the prompt.
     pub open_main: bool,
+    /// Put away pop-ups in apps that Primus opens for the user.
+    pub close_popups: bool,
+    /// Let chat replies look things up with Google Search.
+    pub web_search: bool,
     pub capture_duration: CaptureDuration,
+    pub voice: VoiceSettings,
 }
 
 impl Default for Settings {
@@ -183,7 +190,10 @@ impl Default for Settings {
             orb: true,
             orb_position: None,
             open_main: false,
+            close_popups: true,
+            web_search: true,
             capture_duration: CaptureDuration::AskEveryTime,
+            voice: VoiceSettings::default(),
         }
     }
 }
@@ -200,9 +210,11 @@ impl Settings {
                 "orb_x" => x = value.parse().ok(),
                 "orb_y" => y = value.parse().ok(),
                 "activation" => s.open_main = value == "main",
+                "popups" => s.close_popups = value != "leave",
+                "web_search" => s.web_search = value != "off",
                 "capture_duration" => capture = value,
                 "capture_custom_minutes" => custom = value.parse().unwrap_or(10),
-                _ => {}
+                _ => s.voice.read(name, value),
             }
         }
         s.orb_position = x.zip(y);
@@ -221,11 +233,13 @@ impl Settings {
             out += &format!("orb_x={x}\norb_y={y}\n");
         }
         out += &format!("activation={}\n", if self.open_main { "main" } else { "prompt" });
+        out += &format!("popups={}\n", if self.close_popups { "close" } else { "leave" });
+        out += &format!("web_search={}\n", if self.web_search { "on" } else { "off" });
         out += &format!("capture_duration={}\n", self.capture_duration.setting_value());
         if let CaptureDuration::CustomMinutes(minutes) = &self.capture_duration {
             out += &format!("capture_custom_minutes={minutes}\n");
         }
-        out
+        out + &self.voice.serialize()
     }
 }
 
@@ -243,6 +257,10 @@ pub enum Orb {
     Authorized,
     AwaitingControl,
     Executing,
+    Listening,
+    Transcribing,
+    Speaking,
+    MicUnavailable,
 }
 
 /// What is true right now; the orb shows the most important of these.
@@ -258,6 +276,7 @@ pub struct Facts {
     pub screen_authorized: bool,
     pub control_awaiting: bool,
     pub control_executing: bool,
+    pub voice: VoiceState,
 }
 
 impl Orb {
@@ -267,9 +286,14 @@ impl Orb {
             _ if f.capturing => Orb::Capturing,
             _ if f.control_awaiting => Orb::AwaitingControl,
             _ if f.control_executing => Orb::Executing,
+            _ if f.voice == VoiceState::Confirming => Orb::AwaitingApproval,
+            _ if f.voice == VoiceState::Listening || f.voice == VoiceState::FollowUp => Orb::Listening,
+            _ if f.voice == VoiceState::Transcribing => Orb::Transcribing,
+            _ if f.voice == VoiceState::Speaking => Orb::Speaking,
             _ if f.busy && f.replying => Orb::Responding,
             _ if f.busy => Orb::Processing,
             _ if f.failed => Orb::Error,
+            _ if f.voice == VoiceState::MicUnavailable => Orb::MicUnavailable,
             _ if f.screen_authorized => Orb::Authorized,
             _ if f.paused => Orb::Paused,
             _ if f.prompt_open => Orb::Activated,
@@ -311,6 +335,10 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
         Orb::AwaitingApproval => [255.0, 190.0, 80.0],
         Orb::Capturing => [80.0, 220.0, 200.0],
         Orb::Error => [255.0, 100.0, 100.0],
+        Orb::Listening => [255.0, 90.0, 140.0],
+        Orb::Transcribing => [190.0, 120.0, 255.0],
+        Orb::Speaking => [110.0, 220.0, 120.0],
+        Orb::MicUnavailable => [200.0, 130.0, 60.0],
         Orb::Paused => [130.0, 130.0, 140.0],
     };
     let wave = |period: f32| 0.5 + 0.5 * (t * TAU / period).sin();
@@ -321,6 +349,8 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
         Orb::Executing => 0.3 + 0.2 * wave(1.4),
         Orb::Responding => 0.30 + 0.30 * wave(0.9),
         Orb::Paused => 0.05,
+        Orb::Listening => 0.35 + 0.35 * wave(1.2),
+        Orb::Speaking => 0.30 + 0.25 * wave(0.7),
         Orb::Authorized => 0.18,
         _ => 0.45,
     };
@@ -344,12 +374,12 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
             let angle = dy.atan2(dx);
             let mark = match state {
                 // A rotating arc.
-                Orb::Processing => {
+                Orb::Processing | Orb::Transcribing => {
                     let turn = (angle - t * TAU / 1.2).rem_euclid(TAU) / TAU;
                     if (d - 0.50).abs() < 0.06 { turn * turn } else { 0.0 }
                 }
                 // Three moving bars.
-                Orb::Responding => (-1..=1)
+                Orb::Responding | Orb::Speaking => (-1..=1)
                     .map(|i| {
                         let height = 0.10 + 0.20 * (t * 7.0 + i as f32 * 1.7).sin().abs();
                         f32::from((dx - i as f32 * 0.19).abs() < 0.05 && dy.abs() < height)
@@ -358,9 +388,11 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
                 // A pulsing centre dot.
                 Orb::Capturing => edge(0.16 + 0.08 * wave(0.8)),
                 // Exclamation mark.
-                Orb::AwaitingApproval | Orb::Error => {
+                Orb::AwaitingApproval | Orb::Error | Orb::MicUnavailable => {
                     f32::from(dx.abs() < 0.06 && ((-0.32..0.08).contains(&dy) || (0.18..0.30).contains(&dy)))
                 }
+                // A ring that opens and closes.
+                Orb::Listening => (1.0 - ((d - 0.28 - 0.12 * wave(1.2)) * 16.0).abs()).max(0.0),
                 Orb::AwaitingControl => (1.0 - ((d - 0.34) * 16.0).abs()).max(0.0),
                 Orb::Executing => {
                     let turn = (angle - t * TAU / 1.7).rem_euclid(TAU) / TAU;
@@ -386,8 +418,43 @@ pub fn orb_pixels(state: Orb, t: f32, size: usize) -> Vec<u32> {
     out
 }
 
+/// A red dot, upper right, shown for as long as the microphone is open.
+pub fn mic_dot(pixels: &mut [u32], size: usize) {
+    let half = size as f32 / 2.0;
+    let radius = size as f32 * 0.14;
+    let centre = (size as f32 - radius - 1.0, radius + 1.0);
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = ((i % size) as f32 + 0.5, (i / size) as f32 + 0.5);
+        let d = ((x - centre.0).powi(2) + (y - centre.1).powi(2)).sqrt();
+        if d <= radius.min(half) {
+            *pixel = 0xFFFF_3B30;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_orb_says_what_the_voice_is_doing_and_approvals_come_first() {
+        let speaking = Facts {
+            busy: true,
+            voice: VoiceState::Speaking,
+            ..Default::default()
+        };
+        assert_eq!(Orb::from_facts(speaking), Orb::Speaking);
+        assert_eq!(
+            Orb::from_facts(Facts {
+                control_awaiting: true,
+                ..speaking
+            }),
+            Orb::AwaitingControl
+        );
+        let mut pixels = orb_pixels(Orb::Idle, 0.0, 60);
+        let before = pixels.clone();
+        mic_dot(&mut pixels, 60);
+        assert_ne!(pixels, before);
+    }
+
     use super::*;
 
     #[derive(Default)]
@@ -445,7 +512,14 @@ mod tests {
             orb: false,
             orb_position: Some((-1900, 40)),
             open_main: true,
+            close_popups: false,
+            web_search: false,
             capture_duration: CaptureDuration::AskEveryTime,
+            voice: VoiceSettings {
+                wake: true,
+                microphone: "Headset".into(),
+                ..Default::default()
+            },
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse("hotkey=nonsense\norb_x=4"), Settings::default());

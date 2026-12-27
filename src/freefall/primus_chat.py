@@ -14,6 +14,7 @@ import re
 import sys
 from collections.abc import AsyncIterator, Callable
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -23,11 +24,54 @@ from .providers.gemini import GeminiProvider
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_IMAGE = 8 * 1024 * 1024
+MAX_AUDIO = 1024 * 1024  # 30 s of 16 kHz mono 16-bit
 MODEL_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
 
 
 class ChatRequestError(ValueError):
     pass
+
+
+class AudioClip:
+    """One spoken utterance, sent inline for transcription and never stored."""
+
+    mime = "audio/wav"
+
+    def __init__(self, wav: bytes) -> None:
+        self._wav = wav
+
+    def b64(self) -> str:
+        return base64.b64encode(self._wav).decode("ascii")
+
+
+SOURCES = "\n\nSources:\n- ["
+
+
+def wants_search(raw: bytes) -> bool:
+    """Only an ordinary chat reply asks to search; never one with a picture or
+    recording."""
+    try:
+        obj = json.loads(raw)
+        return obj.get("search") is True and not obj.get("images") and not obj.get("audio")
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        return False
+
+
+def source_list(provider: Any) -> str:
+    """Markdown links to what a searched reply used, or nothing."""
+
+    def label(text: str) -> str:
+        return " ".join(text.replace("[", "(").replace("]", ")").split())[:120]
+
+    lines = [
+        f"- [{label(title)}]({quote(uri, safe=':/?&=%#+,;@!$~*-._')})"
+        for title, uri in getattr(provider, "sources", [])[:5]
+    ]
+    lines += [
+        f"- [Searched Google for: {label(q)}](https://www.google.com/search?q={quote(q, safe='')})"
+        for q in getattr(provider, "queries", [])[:3]
+    ]
+    return "\n\nSources:\n" + "\n".join(lines) if lines else ""
 
 
 def parse_request(raw: bytes) -> tuple[str, str, list[Message], list[Frame]]:
@@ -55,6 +99,9 @@ def parse_request(raw: bytes) -> tuple[str, str, list[Message], list[Frame]]:
         text = turn.get("content")
         if not isinstance(text, str) or not text:
             raise ChatRequestError("conversation contains an empty message")
+        if turn["role"] == "assistant":
+            # The link list was for the user; the model does not need it back.
+            text = text.split(SOURCES)[0] or text
         messages.append(Message("assistant" if turn["role"] == "assistant" else "user", text))
     images: list[Frame] = []
     raw_images = obj.get("images", [])
@@ -76,6 +123,18 @@ def parse_request(raw: bytes) -> tuple[str, str, list[Message], list[Frame]]:
         if not jpeg or len(jpeg) > MAX_IMAGE:
             raise ChatRequestError("screen inspection image is too large")
         images.append(Frame(jpeg=jpeg, width=width, height=height, t=0.0, label="Primus screen inspection"))
+    audio = obj.get("audio")
+    if audio is not None:
+        data = audio.get("data") if isinstance(audio, dict) else None
+        if not isinstance(data, str) or len(data) > ((MAX_AUDIO + 2) // 3) * 4:
+            raise ChatRequestError("the recording is too large or malformed")
+        try:
+            wav = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            raise ChatRequestError("the recording is malformed") from None
+        if images or len(wav) < 44 or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+            raise ChatRequestError("the recording is malformed")
+        images.append(AudioClip(wav))
     return model, key.strip(), messages, images
 
 
@@ -89,6 +148,10 @@ async def response_events(
         yield {"type": "error", "message": str(exc), "status": None}
         return
 
+    if any(isinstance(item, AudioClip) for item in images):
+        # Tells the app this bridge really passes the recording on.
+        yield {"type": "audio"}
+
     try:
         make = provider_factory or (
             lambda selected_model, api_key: GeminiProvider(
@@ -98,16 +161,32 @@ async def response_events(
             )
         )
         provider = make(model, key)
+        search = wants_search(raw)
         produced = False
-        async for delta in provider.stream(messages, images=images, max_tokens=2048):
-            if not isinstance(delta, str):
-                continue
-            if delta:
-                produced = True
-                yield {"type": "delta", "text": str(delta)}
+        while True:
+            provider.search = search
+            try:
+                async for delta in provider.stream(messages, images=images, max_tokens=8192):
+                    if not isinstance(delta, str):
+                        continue
+                    if delta:
+                        produced = True
+                        yield {"type": "delta", "text": str(delta)}
+                break
+            except ProviderError:
+                if not search or produced:
+                    raise
+                # The model or the key's quota may not allow searching.
+                search = False
+                yield {"type": "delta", "text": "(Web search is unavailable right now, so this may be out of date.)\n\n"}
         if not produced:
             yield {"type": "error", "message": "Gemini returned no text content.", "status": None}
             return
+        if getattr(getattr(provider, "timing", None), "truncated", False):
+            yield {"type": "delta", "text": "\n\n(The reply hit its length limit. Ask me to continue.)"}
+        sources = source_list(provider) if search else ""
+        if sources:
+            yield {"type": "delta", "text": sources}
         yield {"type": "complete"}
     except ProviderError as exc:
         yield {

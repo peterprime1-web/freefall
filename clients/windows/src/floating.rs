@@ -29,6 +29,7 @@ type Drag = (POINT, (i32, i32), bool);
 thread_local! {
     static OWNER: Cell<isize> = const { Cell::new(0) };
     static STATE: Cell<Orb> = const { Cell::new(Orb::Idle) };
+    static MIC: Cell<bool> = const { Cell::new(false) };
     static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
     static START: Instant = Instant::now();
 }
@@ -167,6 +168,23 @@ pub fn set_orb(hwnd: HWND, state: Orb) {
     }
 }
 
+/// The open-microphone dot on the orb, and the same in words on the tray icon.
+pub fn set_microphone(owner: HWND, orb: HWND, open: bool) {
+    if MIC.replace(open) == open {
+        return;
+    }
+    paint(orb);
+    let mut data = tray_data(owner);
+    data.uFlags = NIF_TIP;
+    let tip = if open { "Primus: microphone on" } else { "Primus" };
+    data.szTip.fill(0);
+    for (to, from) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *to = from;
+    }
+    // SAFETY: data is complete.
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
 fn bitmap_info(size: i32) -> BITMAPINFO {
     BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -185,7 +203,10 @@ fn bitmap_info(size: i32) -> BITMAPINFO {
 
 /// A 32-bit bitmap holding the orb.
 fn orb_bitmap(state: Orb, t: f32, size: i32) -> Option<HBITMAP> {
-    let pixels = desktop::orb_pixels(state, t, size as usize);
+    let mut pixels = desktop::orb_pixels(state, t, size as usize);
+    if MIC.get() {
+        desktop::mic_dot(&mut pixels, size as usize);
+    }
     let mut bits = std::ptr::null_mut();
     // SAFETY: the section holds size * size 32-bit pixels, exactly what is copied.
     unsafe {

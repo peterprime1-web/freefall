@@ -99,6 +99,11 @@ class GeminiProvider:
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
         self.timing = StreamTiming()
+        # Set to let the model look things up with Google Search. The queries
+        # it ran and the pages it used are left here after a reply.
+        self.search = False
+        self.queries: list[str] = []
+        self.sources: list[tuple[str, str]] = []
 
     async def stream(
         self,
@@ -114,6 +119,9 @@ class GeminiProvider:
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
         payload = build_payload(messages, images, max_tokens, self.thinking)
+        self.queries, self.sources = [], []
+        if self.search:
+            payload["tools"] = [{"google_search": {}}]
         retried = False
         while True:
             yielded = False
@@ -141,6 +149,15 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        grounding = cand.get("groundingMetadata") or {}
+                        for query in grounding.get("webSearchQueries") or []:
+                            if isinstance(query, str) and query not in self.queries:
+                                self.queries.append(query)
+                        for chunk in grounding.get("groundingChunks") or []:
+                            web = chunk.get("web") or {}
+                            source = (str(web.get("title") or "page"), str(web.get("uri") or ""))
+                            if source[1].startswith("https://") and source not in self.sources:
+                                self.sources.append(source)
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                     usage = ev.get("usageMetadata")

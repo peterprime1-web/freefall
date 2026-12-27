@@ -325,6 +325,20 @@ impl Chat {
         ]
     }
 
+    /// Messages in the open conversation.
+    pub fn turn_count(&self) -> usize {
+        self.turns.len()
+    }
+
+    /// The reply to the request made when there were `mark` messages: what has
+    /// arrived while it streams, then the saved answer.
+    pub fn reply_after(&self, mark: usize) -> &str {
+        match self.turns.last() {
+            Some((role, content)) if self.turns.len() > mark && role == "assistant" && !self.busy => content,
+            _ => &self.partial,
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy
     }

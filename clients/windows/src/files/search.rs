@@ -129,11 +129,51 @@ pub fn folder_of(access: &Access, e: &Entry) -> String {
     format!("{root}/{below}").trim_end_matches('/').to_lowercase()
 }
 
+/// Lower case words: "My_CV-final.docx" reads as "my cv final docx".
+fn plain(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a path holds a word, however the path spaces it, in the singular
+/// or plural.
+fn holds(path: &str, word: &str) -> bool {
+    let word = plain(word).replace(' ', "");
+    let compact = path.replace(' ', "");
+    let single = word.strip_suffix('s').filter(|w| w.len() >= 3);
+    compact.contains(&word) || single.is_some_and(|w| compact.contains(w))
+}
+
+/// One letter wrong, missing or extra.
+fn near(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len() < 4 || a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a[start..]
+        .iter()
+        .rev()
+        .zip(b[start..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a.len().max(b.len()) - start - end <= 1
+}
+
 fn matches(e: &Entry, q: &Query, folder: &str) -> bool {
     let relative = e.relative.to_lowercase();
     let name = relative.rsplit('/').next().unwrap_or_default();
-    q.name.iter().all(|w| name.contains(&w.to_lowercase()))
-        && (q.extensions.is_empty() || q.extensions.contains(&extension(&e.path)))
+    // Words may come from the file's name or the folders it is in.
+    let path = plain(&format!("{folder}/{name}"));
+    q.name.iter().all(|w| holds(&path, w)) && fits(e, q, folder)
+}
+
+/// Everything but the name.
+fn fits(e: &Entry, q: &Query, folder: &str) -> bool {
+    (q.extensions.is_empty() || q.extensions.contains(&extension(&e.path)))
         && q.folder
             .as_ref()
             .is_none_or(|f| folder.contains(&f.replace('\\', "/").to_lowercase()))
@@ -171,6 +211,70 @@ pub fn search(access: &Access, q: &Query, stop: &dyn Fn() -> bool) -> Found {
             }
         }
         found.entries = hits;
+    }
+    found
+}
+
+/// The files nearest to a name that matched nothing: most words found,
+/// allowing for a typo. Only for showing or opening, never for changes.
+pub fn closest(access: &Access, q: &Query, stop: &dyn Fn() -> bool) -> Vec<Entry> {
+    if q.name.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(usize, Entry)> = scan(access, stop)
+        .entries
+        .into_iter()
+        .filter_map(|e| {
+            let folder = folder_of(access, &e);
+            if !fits(&e, q, &folder) {
+                return None;
+            }
+            let path = plain(&format!(
+                "{folder}/{}",
+                e.relative.rsplit('/').next().unwrap_or_default()
+            ));
+            let found = q
+                .name
+                .iter()
+                .filter(|w| holds(&path, w) || path.split(' ').any(|part| near(&w.to_lowercase(), part)))
+                .count();
+            (found * 2 >= q.name.len() && found > 0).then_some((found, e))
+        })
+        .collect();
+    let best = scored.iter().map(|s| s.0).max().unwrap_or(0);
+    scored.retain(|s| s.0 == best);
+    scored.sort_by_key(|s| std::cmp::Reverse(s.1.modified));
+    scored.into_iter().map(|s| s.1).collect()
+}
+
+/// Folders whose name holds every word, nearest the top first.
+pub fn folders(access: &Access, words: &[String], stop: &dyn Fn() -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        access.roots().iter().map(|r| (r.clone(), 0)).collect();
+    let mut seen = 0;
+    while let Some((folder, depth)) = queue.pop_front() {
+        if stop() || seen >= MAX_FILES {
+            break;
+        }
+        seen += 1;
+        let name = plain(&folder.file_name().unwrap_or_default().to_string_lossy());
+        if !words.is_empty() && words.iter().all(|w| holds(&name, w)) {
+            found.push(folder.clone());
+        }
+        let Ok(children) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let name = child.file_name().to_string_lossy().into_owned();
+            if depth < MAX_DEPTH
+                && child.metadata().is_ok_and(|m| m.is_dir())
+                && !private_dir(&name)
+                && !NOISE.contains(&name.to_lowercase().as_str())
+            {
+                queue.push_back((child.path(), depth + 1));
+            }
+        }
     }
     found
 }

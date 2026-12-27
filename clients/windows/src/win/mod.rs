@@ -1,6 +1,7 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
 pub mod capture;
 pub mod clipboard;
@@ -9,6 +10,8 @@ pub mod jpeg;
 pub mod monitor;
 pub mod ocr;
 pub mod probe;
+pub mod speech;
+pub mod tts;
 
 use freefall_client_core::backend::Backends;
 use freefall_client_core::privacy::TargetBinding;

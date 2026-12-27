@@ -133,6 +133,40 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## Voice
+
+Click the microphone, or turn on **Listen for the wake word** in Settings
+(off by default) and say "Hey Primus". After a reply you can follow up without
+the wake phrase for a few seconds. Spoken requests go through the same routes,
+permissions and confirmation boxes as typed ones; confirmations are read out
+but answered only by a click. "Stop" or "that's all" ends the conversation,
+"close Primus" quits.
+
+- The wake phrase is found on this computer, by the Windows speech recognizer
+  (it needs a Windows speech language, for example English). Only short
+  stretches of sound are examined.
+- Speech to text is Gemini by default: the recording of what you say after
+  waking is sent, and not stored. The Windows choice stays on this computer
+  and is less accurate.
+- Replies are spoken by the installed Windows voices.
+- While the microphone is open the orb shows a red dot, even if the orb is
+  otherwise hidden. It closes on pause, screen lock and exit.
+
+### Manual checks
+
+1. Start with the wake word off: no red dot, no Windows microphone icon.
+2. Click the microphone, ask a question; it is shown, answered and spoken.
+3. Ask a follow-up without the wake phrase, then stay quiet until standby.
+4. Turn the wake word on, say "Hey Primus", pause, ask. Then in one breath.
+5. Talk normally near the computer for a few minutes; count false wakes.
+6. While it speaks: say "Hey Primus", press the shortcut, click Stop speaking.
+7. Try a screen question and a file deletion by voice: each still needs a click.
+8. Say "stop", then "close Primus".
+9. Pause activation, lock Windows, exit: the microphone closes each time.
+10. Unplug the chosen microphone and plug it back in.
+11. Refuse microphone access in Windows privacy settings and try to talk.
+12. Watch CPU and memory in Task Manager while it waits for the wake word.
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |
@@ -373,3 +407,17 @@ expenses" or "undo the last file change".
   Deleting means the Recycle Bin, and you restore from there.
 - To answer, Gemini receives file names and the relevant excerpts. Answers are
   kept in chat history, so later messages in that chat send them again.
+
+## Playing files, pop-ups and longer tasks
+
+- "Play me a video", "play the song X", "play the next one", "open my X folder": files are looked for only in the folders you added. Only videos, music, pictures, documents and folders are opened, never programs, scripts or shortcuts.
+- Pop-ups: after Primus opens an app it presses only Not now, No thanks, Later, Skip, Dismiss, Close, Got it or Cancel inside a dialog. It never presses Accept, OK, Sign in, Buy or anything on a save or delete question. Say "close the popup" at other times. Turn it off in Settings.
+- Apps you open yourself are not watched.
+
+Check on a real Windows PC: open Word through Primus with a pop-up due; "open Word and write a short letter"; a task with several dialogs; "play me a video file" with a Videos folder added.
+
+"Use computer" is no longer needed for requests that name an app ("write a short letter in Word") or point at the screen ("click Save"). The approvals are unchanged, and the button stays for anything Primus does not recognise.
+
+## Web search
+
+Chat replies can use Gemini's Google Search tool, with no browser opened; sources are listed under the answer. It is not used for screen captures, computer plans or file requests. Turn it off with "Search the web when answering" in Settings. Google may limit or charge for search on your API key. Google's terms require its Search Suggestions widget, which Primus does not yet render (it links the queries instead): sort that out before giving Primus to others.

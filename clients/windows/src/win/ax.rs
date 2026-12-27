@@ -232,6 +232,18 @@ impl WinAx {
         Ok(())
     }
 
+    /// A text field's whole value.
+    pub fn field_value(&self, target: TargetBinding, element: &AxElement) -> Result<String, String> {
+        let live = self.live(target, element)?;
+        // SAFETY: ValuePattern on a live, non-password element.
+        unsafe {
+            live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentValue())
+        }
+        .map(|t| t.to_string())
+        .map_err(err("read value"))
+    }
+
     /// All the text in a document control.
     pub fn document_text(&self, target: TargetBinding, element: &AxElement) -> Result<String, String> {
         let live = self.live(target, element)?;

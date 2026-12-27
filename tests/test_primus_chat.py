@@ -95,7 +95,7 @@ def test_streamed_deltas_and_empty_reply_completion():
     class Provider:
         async def stream(self, messages, **kwargs):
             assert messages[-1].content == "Hello"
-            assert kwargs["max_tokens"] == 2048
+            assert kwargs["max_tokens"] == 8192
             yield "Hi "
             yield "there."
 
@@ -141,3 +141,76 @@ def test_rate_limit_and_network_failures_are_reported_without_secrets():
 
 async def _collect(events):
     return [event async for event in events]
+
+
+def test_a_recording_is_sent_inline_as_audio():
+    wav = b"RIFF" + bytes(4) + b"WAVE" + bytes(36)
+    _, _, _, media = parse_request(request(audio={"data": base64.b64encode(wav).decode()}))
+    payload = build_payload([Message("user", "Transcribe")], media, 512, None)
+    assert payload["contents"][-1]["parts"][0]["inline_data"] == {
+        "mime_type": "audio/wav", "data": base64.b64encode(wav).decode()
+    }
+
+
+def test_a_malformed_recording_is_refused():
+    for bad in ({"data": "!!"}, {"data": base64.b64encode(b"not audio").decode()}, "text"):
+        try:
+            parse_request(request(audio=bad))
+        except ValueError as error:
+            assert "recording" in str(error)
+        else:
+            raise AssertionError(bad)
+
+
+def test_the_bridge_says_it_took_the_recording():
+    class Heard:
+        async def stream(self, messages, *, images, **kwargs):
+            yield "hello"
+
+    async def run():
+        wav = b"RIFF" + bytes(4) + b"WAVE" + bytes(36)
+        raw = request(audio={"data": base64.b64encode(wav).decode()})
+        return [e["type"] async for e in response_events(raw, lambda *_: Heard())]
+
+    assert asyncio.run(run()) == ["audio", "delta", "complete"]
+
+
+class SearchingProvider:
+    def __init__(self, fail=False):
+        self.fail, self.search, self.seen = fail, False, []
+        self.queries = ["rain [today]"]
+        self.sources = [("example.com", "https://example.com/a(b)")]
+
+    async def stream(self, messages, **kwargs):
+        self.seen.append((self.search, [m.content for m in messages]))
+        if self.fail and self.search:
+            raise ProviderError("HTTP 429 from Gemini", status=429)
+        yield "It rained."
+
+
+def _search_request(**extra):
+    old = "Earlier answer.\n\nSources:\n- [a](https://a.com)"
+    turns = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": old}, {"role": "user", "content": "rain?"}]
+    return json.dumps({"model": "gemini-2.5-flash", "api_key": "k", "messages": turns, "search": True, **extra}).encode()
+
+
+async def _reply(provider):
+    events = [e async for e in response_events(_search_request(), lambda m, k: provider)]
+    assert events[-1] == {"type": "complete"}
+    return "".join(e.get("text", "") for e in events)
+
+
+def test_a_searched_reply_lists_its_sources_and_does_not_send_old_lists_back():
+    provider = SearchingProvider()
+    text = asyncio.run(_reply(provider))
+    assert "[example.com](https://example.com/a%28b%29)" in text
+    assert "[Searched Google for: rain (today)](https://www.google.com/search?q=rain%20%5Btoday%5D)" in text
+    assert provider.seen == [(True, ["hi", "Earlier answer.", "rain?"])]
+
+
+def test_a_reply_still_comes_when_search_is_refused():
+    provider = SearchingProvider(fail=True)
+    text = asyncio.run(_reply(provider))
+    assert "unavailable" in text and "It rained." in text and "Sources" not in text
+    assert [s for s, _ in provider.seen] == [True, False]
+

@@ -19,14 +19,15 @@ use windows::{
             Shell::{
                 FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
                 FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SHFILEOPSTRUCTW,
-                SHFileOperationW, SIGDN_FILESYSPATH,
+                SHFileOperationW, SIGDN_FILESYSPATH, ShellExecuteW,
             },
             WindowsAndMessaging::{
                 IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+                SW_SHOWNORMAL,
             },
         },
     },
-    core::{HSTRING, PCWSTR},
+    core::{HSTRING, PCWSTR, w},
 };
 
 use crate::files::{access::display, assistant::Host, ops::Trash};
@@ -56,6 +57,7 @@ impl Host for FileHost<'_> {
         if self.stopped() {
             return false;
         }
+        crate::voice_host::confirm(&format!("Please confirm on screen. {title}."));
         // SAFETY: both strings live for the call. No owner: this thread has
         // no window, and the box stays on top.
         let answer = unsafe {
@@ -66,8 +68,22 @@ impl Host for FileHost<'_> {
                 MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
             )
         };
+        crate::voice_host::confirmed();
         // Stop pressed while the box was open wins over OK.
         answer == IDOK && !self.stopped()
+    }
+
+    fn open(&self, path: &Path) -> Result<(), String> {
+        let path = HSTRING::from(crate::files::access::display(path));
+        // SAFETY: the strings live for the call. The caller allows only media,
+        // documents and folders.
+        let result = unsafe { ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL) };
+        // By Windows convention, above 32 means it started.
+        if result.0 as usize > 32 {
+            Ok(())
+        } else {
+            Err("Windows could not open it. Check that a program is set for this file type.".into())
+        }
     }
 
     fn progress(&self, text: &str) {

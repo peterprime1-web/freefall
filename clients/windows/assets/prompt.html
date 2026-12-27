@@ -66,7 +66,8 @@ footer{display:flex;gap:8px;margin-top:auto}
     else if (m.type === "state" && !m.busy) {
       const last = m.messages[m.messages.length - 1];
       // A failed request leaves its notice in place.
-      if (last && last.role === "assistant") show("", last.content);
+      // Links cannot be clicked here: their names only, "Open Primus" for the rest.
+      if (last && last.role === "assistant") show("", last.content.replace(/\[([^\]\n]+)\]\(https:\/\/[^\s)]+\)/g, "$1"));
     }
   }
   $("inspect").onclick = () => ask("inspect", "What's on my screen?");

@@ -3,6 +3,7 @@
 use super::{
     access::{Access, display},
     create, docs,
+    media::{self, Play, Which},
     ops::{self, Op, Risk, Trash},
     plan::{self, Body, By, Change, Changes, Task},
     search::{self, Entry, Query},
@@ -23,6 +24,8 @@ pub trait Host {
     /// Text that stays in the conversation, such as a long list to check.
     fn show(&self, text: &str);
     fn stopped(&self) -> bool;
+    /// Opens a file or folder with the program Windows uses for it.
+    fn open(&self, path: &Path) -> Result<(), String>;
 }
 
 /// What one request leaves for the next in the same conversation.
@@ -34,6 +37,8 @@ pub struct Memory {
     pub keepers: Vec<(PathBuf, PathBuf)>,
     /// A request waiting for the user's answer to a question.
     pub question: Option<String>,
+    /// Which of `files` was opened last.
+    pub opened: Option<usize>,
 }
 
 pub struct Session<'a> {
@@ -127,6 +132,11 @@ impl Session<'_> {
             None => instruction.to_string(),
         };
         let instruction = instruction.as_str();
+        if let Some(play) = media::request(instruction)
+            && let Some(reply) = self.play(&play)?
+        {
+            return Ok(Some(reply));
+        }
         let prompt = plan::intent_prompt(instruction, &folders, &self.day(self.now), self.memory.files.len());
         let intent = plan::parse_intent(&self.host.ask(prompt)?, self.now)?;
         self.check_stop()?;
@@ -135,16 +145,25 @@ impl Session<'_> {
             Task::Clarify(question) => self.clarify(instruction, question),
             Task::Undo => self.undo()?,
             Task::History => self.history(),
+            Task::Open(true) => self.open_folder(&intent.query)?,
             task => {
                 self.host.progress("Looking through your allowed folders…");
-                let found = self.select(&intent.query, intent.previous);
+                let mut found = self.select(&intent.query, intent.previous);
                 self.check_stop()?;
                 if intent.previous && found.entries.is_empty() {
                     return Ok(Some(
                         "I'm not sure which files you mean. Ask me to find them first, or name them.".into(),
                     ));
                 }
+                // Nothing by that exact name: offer the nearest, for looking
+                // and opening only, never for changes.
+                let mut near = false;
+                if found.entries.is_empty() && matches!(task, Task::Find | Task::Open(_)) {
+                    found.entries = search::closest(self.access, &intent.query, &|| self.host.stopped());
+                    near = !found.entries.is_empty();
+                }
                 let mut reply = match task {
+                    Task::Open(_) => self.open_file(&found.entries)?,
                     Task::Find => self.list(&found.entries),
                     Task::Duplicates => self.duplicates(&found.entries),
                     Task::Read => self.read(instruction, &found.entries)?,
@@ -160,6 +179,9 @@ impl Session<'_> {
                         self.create(instruction, sources)?
                     }
                 };
+                if near {
+                    reply.insert_str(0, "Nothing has exactly that name, so these are the closest.\n\n");
+                }
                 if found.partial {
                     reply.push_str("\n\nThe folders are large or partly unreadable, so this may be incomplete.");
                 }
@@ -167,6 +189,104 @@ impl Session<'_> {
             }
         };
         Ok(Some(reply))
+    }
+
+    /// Opens a file from an allowed folder, if it is of a type that only
+    /// shows or plays.
+    fn launch(&self, path: &Path) -> Result<(), String> {
+        self.check_stop()?;
+        self.access.check(path)?;
+        if !path.is_dir() && !media::openable(path) {
+            return Err(format!(
+                "I only open videos, music, pictures and documents, not {}.",
+                display(path)
+            ));
+        }
+        self.host.open(path)
+    }
+
+    /// Opens entry `index` of the remembered list and says so.
+    fn open_listed(&mut self, index: usize) -> Result<String, String> {
+        let Some(path) = self.memory.files.get(index).cloned() else {
+            return Ok("There are no more in that list.".into());
+        };
+        self.launch(&path)?;
+        self.memory.opened = Some(index);
+        Ok(format!("Opening {}.", display(&path)))
+    }
+
+    /// "Play me a video". None when it is not about the user's files.
+    fn play(&mut self, play: &Play) -> Result<Option<String>, String> {
+        let remembered = !self.memory.files.is_empty() && play.query.name.is_empty();
+        match play.which {
+            Which::Number(n) if remembered => return self.open_listed(n).map(Some),
+            Which::Next if remembered => {
+                return self.open_listed(self.memory.opened.map_or(0, |i| i + 1)).map(Some);
+            }
+            _ => {}
+        }
+        self.host.progress("Looking through your allowed folders…");
+        let stop = || self.host.stopped();
+        let mut found = search::search(self.access, &play.query, &stop).entries;
+        let mut near = false;
+        if found.is_empty() && play.kind_named {
+            found = search::closest(self.access, &play.query, &stop);
+            near = !found.is_empty();
+        }
+        self.check_stop()?;
+        if found.is_empty() {
+            if !play.kind_named {
+                return Ok(None);
+            }
+            return Ok(Some(format!(
+                "I found nothing like that in the folders I may look in ({}). If it is somewhere else, press Folders and add that folder, for example Videos or Downloads.",
+                self.folders().join(", ")
+            )));
+        }
+        self.memory.files = found.iter().take(SHOWN).map(|e| e.path.clone()).collect();
+        self.memory.keepers.clear();
+        let mut reply = self.open_listed(0)?;
+        if near {
+            reply = format!("Nothing has exactly that name; this is the closest. {reply}");
+        }
+        if found.len() > 1 {
+            reply.push_str("\n\nOthers I found:\n");
+            for (i, e) in found.iter().enumerate().skip(1).take(5) {
+                reply.push_str(&format!("\n{}. {}", i + 1, self.line(e)));
+            }
+            reply.push_str("\n\nSay \"play the next one\" or \"play the second one\".");
+        }
+        Ok(Some(reply))
+    }
+
+    /// The model asked to open a file: one match opens, several are offered.
+    fn open_file(&mut self, entries: &[Entry]) -> Result<String, String> {
+        if entries.len() > 1 {
+            let mut reply = self.list(entries);
+            reply.push_str("\n\nWhich one? Say \"open the first one\", for example.");
+            return Ok(reply);
+        }
+        let Some(one) = entries.first() else {
+            return Ok("I found no matching file in your allowed folders.".into());
+        };
+        self.memory.files = vec![one.path.clone()];
+        self.memory.keepers.clear();
+        self.open_listed(0)
+    }
+
+    fn open_folder(&mut self, query: &Query) -> Result<String, String> {
+        let mut words = query.name.clone();
+        words.extend(query.folder.clone());
+        let found = search::folders(self.access, &words, &|| self.host.stopped());
+        let Some(first) = found.first() else {
+            return Ok("I found no folder by that name in your allowed folders.".into());
+        };
+        self.launch(first)?;
+        let mut reply = format!("Opening the folder {}.", display(first));
+        for other in found.iter().skip(1).take(5) {
+            reply.push_str(&format!("\n- also: {}", display(other)));
+        }
+        Ok(reply)
     }
 
     fn clarify(&mut self, instruction: &str, question: &str) -> String {
@@ -581,8 +701,13 @@ mod tests {
         asked: RefCell<Vec<String>>,
         confirms: RefCell<Vec<String>>,
         yes: bool,
+        opened: RefCell<Vec<PathBuf>>,
     }
     impl Host for Fake {
+        fn open(&self, path: &Path) -> Result<(), String> {
+            self.opened.borrow_mut().push(path.into());
+            Ok(())
+        }
         fn ask(&self, prompt: String) -> Result<String, String> {
             self.asked.borrow_mut().push(prompt);
             Ok(self.replies.borrow_mut().remove(0))
@@ -605,6 +730,7 @@ mod tests {
             replies: RefCell::new(replies.iter().map(|s| s.to_string()).collect()),
             asked: Default::default(),
             confirms: Default::default(),
+            opened: Default::default(),
             yes,
         };
         let trash = FakeTrash::default();
@@ -622,6 +748,90 @@ mod tests {
         .expect("run")
         .unwrap_or_default();
         (out, host)
+    }
+
+    fn name(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_video_is_played_without_asking_the_model_and_the_next_one_follows() {
+        let t = Temp::new();
+        t.file("Holiday.mp4", "v");
+        t.file("Lecture.mkv", "v");
+        t.file("virus.exe", "x");
+        t.file("notes.txt", "n");
+        let mut memory = Memory::default();
+        let (out, host) = run(&t, true, &[], "play me a video file", &mut memory);
+        assert!(out.starts_with("Opening ") && out.contains("Others I found"), "{out}");
+        assert!(host.asked.borrow().is_empty(), "no model call");
+        let first = name(&host.opened.borrow()[0]);
+        let (_, host) = run(&t, true, &[], "play the next one", &mut memory);
+        let second = name(&host.opened.borrow()[0]);
+        let mut both = [first, second];
+        both.sort();
+        assert_eq!(both, ["Holiday.mp4", "Lecture.mkv"]);
+    }
+
+    #[test]
+    fn a_name_is_found_through_folders_spacing_and_a_typo() {
+        let t = Temp::new();
+        std::fs::create_dir_all(t.0.join("Semester 2")).unwrap();
+        t.file("Semester 2/MAT141_Mechanics-notes.pdf", "p");
+        for said in ["open the semester mechanics file", "open the mat 141 mechanics pdf"] {
+            let words = if said.contains("semester") {
+                r#"["semester","mechanics"]"#
+            } else {
+                r#"["mat 141","mechanic"]"#
+            };
+            let reply = format!(r#"{{"task":"open","query":{{"name_words":{words}}}}}"#);
+            let (out, host) = run(&t, true, &[&reply], said, &mut Memory::default());
+            assert_eq!(host.opened.borrow().len(), 1, "{said}: {out}");
+        }
+        let reply = r#"{"task":"open","query":{"name_words":["mechanisc","notez"]}}"#;
+        let (out, _) = run(
+            &t,
+            true,
+            &[reply],
+            "open my mechanisc notez file",
+            &mut Memory::default(),
+        );
+        assert!(out.starts_with("Nothing has exactly that name"), "{out}");
+    }
+
+    #[test]
+    fn a_folder_opens_and_a_program_never_does() {
+        let t = Temp::new();
+        std::fs::create_dir_all(t.0.join("School/Projects")).unwrap();
+        t.file("setup.exe", "x");
+        let reply = r#"{"task":"open","want_folder":true,"query":{"name_words":["project"]}}"#;
+        let (out, host) = run(&t, true, &[reply], "open my projects folder", &mut Memory::default());
+        assert!(out.starts_with("Opening the folder"), "{out}");
+        assert_eq!(name(&host.opened.borrow()[0]), "Projects");
+        let store = Temp::new();
+        let access = t.access();
+        let host = Fake {
+            replies: RefCell::new(vec![r#"{"task":"open","query":{"name_words":["setup"]}}"#.into()]),
+            asked: Default::default(),
+            confirms: Default::default(),
+            opened: Default::default(),
+            yes: true,
+        };
+        let trash = FakeTrash::default();
+        let mut memory = Memory::default();
+        let result = Session {
+            access: &access,
+            host: &host,
+            trash: &trash,
+            journal: &store.0.join("h.json"),
+            now: 1_798_000_000,
+            offset: 3600,
+            memory: &mut memory,
+            changed: false,
+        }
+        .run("open the setup file");
+        assert!(result.unwrap_err().contains("only open"));
+        assert!(host.opened.borrow().is_empty());
     }
 
     #[test]
@@ -744,6 +954,7 @@ mod tests {
             replies: Default::default(),
             asked: Default::default(),
             confirms: Default::default(),
+            opened: Default::default(),
             yes: true,
         };
         let access = Access::default();

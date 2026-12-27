@@ -51,6 +51,8 @@ pub fn file_request(text: &str) -> bool {
         "generate",
         "explain",
         "restore",
+        "play",
+        "watch",
     ];
     const THINGS: &[&str] = &[
         "file",
@@ -73,6 +75,17 @@ pub fn file_request(text: &str) -> bool {
         "pptx",
         "slides",
         "report",
+        "video",
+        "videos",
+        "movie",
+        "movies",
+        "song",
+        "songs",
+        "music",
+        "photo",
+        "photos",
+        "picture",
+        "pictures",
     ];
     words.iter().any(|w| VERBS.contains(w)) && words.iter().any(|w| THINGS.contains(w))
 }
@@ -102,9 +115,13 @@ pub fn follow_up(text: &str) -> bool {
         "explain",
         "convert",
         "undo",
+        "open",
+        "play",
+        "watch",
     ];
     const POINTERS: &[&str] = &[
-        "them", "these", "those", "it", "that", "copies", "one", "ones", "first", "second", "third", "last",
+        "them", "these", "those", "it", "that", "copies", "one", "ones", "first", "second", "third", "last", "next",
+        "another",
     ];
     words.iter().any(|w| ACTIONS.contains(w)) && words.iter().any(|w| POINTERS.contains(w))
 }
@@ -123,6 +140,8 @@ fn string(v: &Value) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Task {
     Find,
+    /// Play or open a file, or (true) a folder.
+    Open(bool),
     Duplicates,
     Read,
     Change,
@@ -154,8 +173,8 @@ pub struct Intent {
 pub fn intent_prompt(instruction: &str, folders: &[String], today: &str, previous: usize) -> String {
     format!(
         "You plan file requests for Primus. Today is {today}. The user allowed these folders: {folders:?}. The last answer listed {previous} file(s).\nRequest: {instruction}\n\
-Return ONLY JSON: {{\"task\":\"find\"|\"duplicates\"|\"read\"|\"change\"|\"organise\"|\"create\"|\"undo\"|\"history\"|\"clarify\"|\"chat\",\"use_previous\":boolean,\"by\":[\"year\"|\"month\"|\"type\"],\"question\":string,\"query\":{{\"name_words\":[string],\"extensions\":[string],\"folder\":string,\"contains\":string,\"min_mb\":number,\"max_mb\":number,\"modified_within_days\":integer,\"modified_before_days\":integer,\"created_within_days\":integer,\"not_opened_days\":integer,\"largest_first\":boolean}}}}\n\
-Omit query fields you do not need. read: answer, summarise, compare or extract from document contents. change: rename, move, copy, delete or make folders. organise: sort files into subfolders by year, month or type. create: write a new document, possibly from existing ones. use_previous: the request means the files listed last time (\"them\", \"these\"). The query selects the files the task works on. name_words must be words that really appear in file names. clarify only if you cannot tell what is wanted, with one question. chat: the request is not about the user's files."
+Return ONLY JSON: {{\"task\":\"find\"|\"open\"|\"duplicates\"|\"read\"|\"change\"|\"organise\"|\"create\"|\"undo\"|\"history\"|\"clarify\"|\"chat\",\"use_previous\":boolean,\"by\":[\"year\"|\"month\"|\"type\"],\"question\":string,\"query\":{{\"name_words\":[string],\"extensions\":[string],\"folder\":string,\"contains\":string,\"min_mb\":number,\"max_mb\":number,\"modified_within_days\":integer,\"modified_before_days\":integer,\"created_within_days\":integer,\"not_opened_days\":integer,\"largest_first\":boolean,\"kind\":\"video\"|\"audio\"|\"image\"}},\"want_folder\":boolean}}\n\
+Omit query fields you do not need. open: play or open a file for the user, or a folder (then want_folder is true and name_words is the folder's name). Use kind for videos, music and pictures instead of extensions. read: answer, summarise, compare or extract from document contents. change: rename, move, copy, delete or make folders. organise: sort files into subfolders by year, month or type. create: write a new document, possibly from existing ones. use_previous: the request means the files listed last time (\"them\", \"these\"). The query selects the files the task works on. name_words must be words that really appear in file names. clarify only if you cannot tell what is wanted, with one question. chat: the request is not about the user's files."
     )
 }
 
@@ -169,13 +188,25 @@ pub fn parse_intent(raw: &str, now: i64) -> Result<Intent, String> {
             .map(|d| now - d * 86_400)
     };
     let size = |v: &Value| v.as_f64().filter(|m| *m >= 0.0).map(|m| (m * 1_048_576.0) as u64);
+    let mut extensions: Vec<String> = list(&q["extensions"])
+        .into_iter()
+        .map(|e| e.trim_start_matches(['.', '*']).to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+    // "video" is a kind of file, not an extension or part of a name.
+    let kind = string(&q["kind"]).and_then(|k| super::media::of_kind(&k));
+    if let Some(kind) = kind.filter(|_| extensions.is_empty()) {
+        extensions = kind;
+    }
+    let mut name = list(&q["name_words"]);
+    name.retain(|w| {
+        let w = w.to_lowercase();
+        !["a", "the", "my", "file", "files"].contains(&w.as_str())
+            && (extensions.is_empty() || super::media::of_kind(&w).is_none())
+    });
     let query = Query {
-        name: list(&q["name_words"]),
-        extensions: list(&q["extensions"])
-            .into_iter()
-            .map(|e| e.trim_start_matches(['.', '*']).to_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect(),
+        name,
+        extensions,
         folder: string(&q["folder"]),
         contains: string(&q["contains"]),
         min_size: size(&q["min_mb"]),
@@ -188,6 +219,7 @@ pub fn parse_intent(raw: &str, now: i64) -> Result<Intent, String> {
     };
     let task = match v["task"].as_str() {
         Some("find") => Task::Find,
+        Some("open") => Task::Open(v["want_folder"].as_bool() == Some(true)),
         Some("duplicates") => Task::Duplicates,
         Some("read") => Task::Read,
         Some("change") => Task::Change,

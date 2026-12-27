@@ -95,7 +95,15 @@ pub const DIALOG_CLASS: &str = "#32770";
 /// IsModal), or a classic Win32 dialog box window. Its name and text are the
 /// `dialog` of every element in it.
 pub fn is_dialog(e: &UiaElement) -> bool {
-    e.is_dialog || e.is_modal || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
+    e.is_dialog
+        || e.is_modal
+        || (e.control_type == control::WINDOW && e.class_name == DIALOG_CLASS)
+        || office_dialog(&e.class_name)
+}
+
+/// Microsoft Office draws its own dialogs, which do not all say they are one.
+fn office_dialog(class_name: &str) -> bool {
+    class_name.starts_with("NUIDialog") || class_name.starts_with("bosa_sdm")
 }
 
 /// Longest field value put in an element table.

@@ -5,6 +5,8 @@
 pub enum Request {
     Open(String),
     Close(String),
+    /// Put away a pop-up in an open app.
+    ClosePopup,
     /// Bring an open window to the front.
     Switch(String),
 }
@@ -68,6 +70,27 @@ pub fn parse(text: &str) -> Option<Request> {
         return None;
     }
     let name = said.join(" ");
+    if ["close", "dismiss", "quit", "exit"].contains(&verb.as_str()) || verb == "clear" {
+        let what: Vec<&str> = said
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !["that", "this", "a", "annoying"].contains(w))
+            .collect();
+        if matches!(
+            what.join(" ").as_str(),
+            "popup"
+                | "popups"
+                | "pop up"
+                | "pop ups"
+                | "dialog"
+                | "dialogue"
+                | "dialog box"
+                | "popup window"
+                | "pop up window"
+        ) {
+            return Some(Request::ClosePopup);
+        }
+    }
     match verb.as_str() {
         "open" | "launch" | "start" => Some(Request::Open(name)),
         "close" | "quit" | "exit" => Some(Request::Close(name)),
@@ -138,17 +161,179 @@ pub fn app_name(name: &str) -> String {
     }
 }
 
+/// An ordinary https address, safe to hand to the browser.
+pub fn web_link(url: &str) -> bool {
+    url.len() <= 2000
+        && url
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        && url.chars().all(|c| c.is_ascii_graphic() && !"\"<>\\^`{|}".contains(c))
+}
+
+/// What a typed or spoken message asks Primus to do on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// In a named app, by the name people use for it.
+    In(String),
+    /// In whatever the user is looking at.
+    Here,
+}
+
+const APPS: &[&str] = &[
+    "word",
+    "excel",
+    "powerpoint",
+    "notepad",
+    "chrome",
+    "edge",
+    "firefox",
+    "brave",
+    "browser",
+    "outlook",
+    "spotify",
+    "calculator",
+    "paint",
+    "whatsapp",
+    "telegram",
+    "discord",
+    "settings",
+    "onenote",
+    "teams",
+    "zoom",
+    "vscode",
+];
+
+/// Recognises a request to act in an app without the "Use computer" button.
+/// Questions and ordinary writing stay in the chat. A wrong yes costs one
+/// "Cancel": nothing is read or done before the approval.
+pub fn acts_in(text: &str) -> Option<Act> {
+    let all = words(text);
+    let mut said: &[String] = &all;
+    while said.first().is_some_and(|w| {
+        [
+            "please", "can", "could", "you", "hey", "primus", "okay", "ok", "now", "then", "also", "and", "help", "me",
+        ]
+        .contains(&w.as_str())
+    }) {
+        said = &said[1..];
+    }
+    let said: Vec<&str> = said.iter().map(String::as_str).collect();
+    let first = *said.first()?;
+    let second = said.get(1).copied().unwrap_or_default();
+    let direct = match first {
+        "click" | "tap" | "scroll" => true,
+        "press" => second != "release",
+        "type" => second != "of",
+        _ => false,
+    };
+    const VERBS: &[&str] = &[
+        "write",
+        "add",
+        "insert",
+        "paste",
+        "search",
+        "create",
+        "make",
+        "draft",
+        "put",
+        "enter",
+        "format",
+        "bold",
+        "save",
+        "send",
+        "reply",
+        "play",
+        "pause",
+        "go",
+        "set",
+        "change",
+        "rename",
+        "highlight",
+        "copy",
+        "close",
+        "compose",
+        "select",
+        "fill",
+        "draw",
+        "calculate",
+        "message",
+        "post",
+        "browse",
+        "look",
+        "visit",
+        "use",
+    ];
+    if !direct && !VERBS.contains(&first) {
+        return None;
+    }
+    // "… in Word", "… into my new Excel sheet", "search cats on Chrome".
+    const SKIP: &[&str] = &["the", "my", "a", "an", "new", "blank", "microsoft", "google", "ms"];
+    let named = (0..said.len()).rev().find_map(|at| {
+        let word = said[at];
+        if !["in", "into", "inside", "on", "to", "use"].contains(&word) {
+            return None;
+        }
+        let mut next = at + 1;
+        while said.get(next).is_some_and(|w| SKIP.contains(w)) {
+            next += 1;
+        }
+        let app = *said.get(next).filter(|w| APPS.contains(w))?;
+        // "on" and "to" only at the end: "an essay on chrome extensions".
+        let tail = said[next + 1..]
+            .iter()
+            .all(|w| ["app", "window", "document", "doc", "for", "me", "please"].contains(w));
+        (word != "on" && word != "to" || tail).then(|| app.to_string())
+    });
+    if let Some(app) = named {
+        return Some(Act::In(app));
+    }
+    let here = said.windows(2).any(|w| {
+        ["in", "into", "on"].contains(&w[0]) && w[1] == "it"
+            || w[0] == "this" && ["window", "app", "document", "tab", "box", "field"].contains(&w[1])
+    });
+    (direct || here).then_some(Act::Here)
+}
+
 /// Whether a message the phrases above missed is worth asking the model about.
 pub fn may_be_action(text: &str) -> bool {
     const VERBS: &[&str] = &[
         "open", "launch", "start", "run", "fire", "pull", "bring", "load", "create", "make", "new", "write", "type",
     ];
-    words(text).iter().any(|w| VERBS.contains(&w.as_str()))
+    // Verbs common in chat count only when they point at something on screen.
+    const ON_SCREEN: &[&str] = &[
+        "add",
+        "insert",
+        "paste",
+        "bold",
+        "underline",
+        "save",
+        "send",
+        "print",
+        "delete",
+        "highlight",
+        "search",
+        "change",
+        "select",
+        "fill",
+    ];
+    const POINTS: &[&str] = &["this", "that", "it", "button", "tab", "window", "document"];
+    let said = words(text);
+    let any = |list: &[&str]| said.iter().any(|w| list.contains(&w.as_str()));
+    any(VERBS) || (any(ON_SCREEN) && any(POINTS))
+}
+
+/// Whether the model says the message is for the app already on screen.
+pub fn route_here(raw: &str) -> bool {
+    raw.find('{')
+        .zip(raw.rfind('}'))
+        .and_then(|(a, b)| raw.get(a..=b))
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .is_some_and(|v| v["app"].is_null() && v["use_computer"].as_bool() == Some(true))
 }
 
 pub fn route_prompt(text: &str, names: &[String]) -> String {
     format!(
-        "Decide whether this message to a Windows assistant asks it to open an installed app, possibly to do something in it.\nMessage: {text}\nInstalled apps: {}\nReturn ONLY JSON {{\"app\":string|null,\"task\":string,\"blank_document\":boolean}}. \"app\" is copied exactly from the list. \"task\" is what to do once it is open, or empty if only opening was asked. \"blank_document\" is true only for Word when a new or empty document is wanted. Use a null app for questions, chat, writing that should be answered in this window, or when unsure.",
+        "Decide whether this message to a Windows assistant asks it to open an installed app, possibly to do something in it.\nMessage: {text}\nInstalled apps: {}\nReturn ONLY JSON {{\"app\":string|null,\"task\":string,\"blank_document\":boolean,\"use_computer\":boolean}}. \"use_computer\" is true when the user wants something clicked, typed or changed in an app already on screen and names no app; then \"app\" is null. \"app\" is copied exactly from the list. \"task\" is what to do once it is open, or empty if only opening was asked. \"blank_document\" is true only for Word when a new or empty document is wanted. Use a null app for questions, chat, writing that should be answered in this window, or when unsure.",
         serde_json::json!(names)
     )
 }
@@ -217,6 +402,60 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_plain_https_links_are_opened() {
+        assert!(web_link("https://www.google.com/search?q=rain"));
+        for bad in [
+            "http://a.com",
+            "file:///c:/x.exe",
+            "https://",
+            "https:///x",
+            "https://a.com/\" /c calc",
+            "calc",
+        ] {
+            assert!(!web_link(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn requests_to_act_are_recognised_without_the_button() {
+        let word = || Some(Act::In("word".into()));
+        assert_eq!(acts_in("Write a 200 word essay about rain in Word"), word());
+        assert_eq!(
+            acts_in("can you type my address into the new Microsoft Word document"),
+            word()
+        );
+        assert_eq!(
+            acts_in("search for cheap laptops on Chrome"),
+            Some(Act::In("chrome".into()))
+        );
+        assert_eq!(acts_in("click the blue button"), Some(Act::Here));
+        assert_eq!(acts_in("add a title to this document"), Some(Act::Here));
+    }
+
+    #[test]
+    fn questions_and_ordinary_writing_stay_in_the_chat() {
+        for said in [
+            "how do I add a table in Word",
+            "what is a macro in Excel",
+            "write me a 200 word essay about rain",
+            "write an essay on chrome extensions",
+            "explain this in one word",
+            "type of triangles",
+            "make me a study plan",
+        ] {
+            assert_eq!(acts_in(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn closing_a_pop_up_is_not_closing_an_app() {
+        for said in ["close the popup", "dismiss that pop-up", "please close this dialog box"] {
+            assert_eq!(parse(said), Some(Request::ClosePopup), "{said}");
+        }
+        assert_eq!(parse("close Word"), Some(Request::Close("word".into())));
     }
 
     #[test]

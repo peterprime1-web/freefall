@@ -300,9 +300,11 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     }
     found.sort_by_key(|(g, n, _)| (*g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
+    if truncated {
+        found = keep_useful(found);
+    }
     let table = found
         .into_iter()
-        .take(MAX_ELEMENTS)
         .enumerate()
         .map(|(i, (_, n, dialog))| AxElement {
             n: Some(i as u32 + 1),
@@ -321,6 +323,28 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
         })
         .collect();
     (table, truncated)
+}
+
+/// Cuts a long list to [`MAX_ELEMENTS`] without losing what a task needs most:
+/// dialogs first, then places to type, then the rest. An app with a large
+/// toolbar would otherwise push its document out. The order is kept.
+fn keep_useful(found: Vec<(u8, &AxNode, Option<String>)>) -> Vec<(u8, &AxNode, Option<String>)> {
+    let rank = |i: usize| {
+        let (group, node, dialog) = &found[i];
+        match (dialog, node.role.as_str()) {
+            (Some(_), _) if *group != 2 => 0,
+            (_, "document" | "field" | "combobox") => 1,
+            _ => 2 + *group,
+        }
+    };
+    let mut order: Vec<usize> = (0..found.len()).collect();
+    order.sort_by_key(|i| rank(*i));
+    let keep: std::collections::HashSet<usize> = order.into_iter().take(MAX_ELEMENTS).collect();
+    found
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, item)| keep.contains(&i).then_some(item))
+        .collect()
 }
 
 /// `client.state.frontmost_app`: the target's name when it is frontmost, else

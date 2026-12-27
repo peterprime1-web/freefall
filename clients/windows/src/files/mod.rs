@@ -8,6 +8,7 @@ pub mod access;
 pub mod assistant;
 pub mod create;
 pub mod docs;
+pub mod media;
 pub mod ops;
 pub mod plan;
 pub mod search;

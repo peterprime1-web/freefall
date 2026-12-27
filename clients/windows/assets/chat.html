@@ -61,6 +61,7 @@ body.empty #hello{display:block}
 footer{padding-bottom:10px}
 #box{display:flex;align-items:flex-end;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:24px;padding:10px 10px 10px 18px;box-shadow:0 4px 18px rgba(0,0,0,.08)}
 #box:focus-within{border-color:var(--dim)}
+.msg a{color:var(--accent,#6ea8fe);text-decoration:underline;overflow-wrap:anywhere}
 textarea{flex:1;font:inherit;color:inherit;background:none;border:0;outline:none;resize:none;max-height:200px;padding:5px 0}
 #send{background:var(--accent);color:#fff;width:36px;height:36px;border-radius:50%;padding:9px;flex:none}
 #send:disabled{opacity:.35;cursor:default}
@@ -71,6 +72,12 @@ textarea{flex:1;font:inherit;color:inherit;background:none;border:0;outline:none
 #computer-target-refresh:hover{color:var(--text);background:var(--hover)}
 .computer-row{display:flex;align-items:center;gap:8px;margin-bottom:8px}
 .computer-row .fine{margin:0;text-align:left;flex:1}
+#voice-bar{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:13px;color:var(--dim)}
+#voice-bar .light{width:10px;height:10px;border-radius:50%;background:var(--line);flex:none}
+#voice-bar.mic .light{background:#ff3b30;animation:pulse 1s infinite alternate}
+#voice-text{flex:1}
+#talk{border:1px solid var(--line);background:var(--bg);color:var(--dim);width:36px;height:36px;border-radius:50%;padding:8px;flex:none}
+#talk.on{background:#ff3b30;border-color:#ff3b30;color:#fff}
 .fine{text-align:center;color:var(--dim);font-size:12px;margin-top:8px}
 dialog{max-height:92vh;overflow-y:auto;border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--text);width:min(420px,92vw);padding:22px}
 dialog::backdrop{background:rgba(0,0,0,.45)}
@@ -106,9 +113,15 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       <button id="computer" type="button" title="Ask Primus to use the selected app"><span>Use computer</span></button>
       <span class="fine">Name the app in your request, or let Primus look. It must be open and not minimized.</span>
     </div>
+    <div id="voice-bar" role="status" hidden>
+      <span class="light"></span><span id="voice-text"></span>
+      <button type="button" id="voice-hush">Stop speaking</button>
+      <button type="button" id="voice-end">End</button>
+    </div>
     <div id="box">
       <textarea id="input" rows="1" placeholder="Message Primus" aria-label="Message"></textarea>
       <button id="inspect" type="button" title="Ask Primus to inspect your screen"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8m-4-3v3M8 11h8m-4-4v8"/></svg><span>Ask about screen</span></button>
+      <button id="talk" type="button" title="Talk to Primus" aria-label="Talk to Primus"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
       <button id="send" aria-label="Send" disabled></button>
     </div>
     <div class="fine">Screen questions ask before capture. An approved screenshot is sent to Gemini and not saved.</div>
@@ -125,6 +138,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <label for="s-activation">The shortcut and orb open</label>
     <select id="s-activation"><option value="prompt">The floating prompt</option><option value="main">The main window</option></select>
     <label><input type="checkbox" id="s-orb"> Show the floating orb</label>
+    <label><input type="checkbox" id="s-popups"> Close pop-ups in apps I open</label>
+    <label><input type="checkbox" id="s-search"> Search the web when answering</label>
     <button type="button" id="s-reset-orb">Reset orb position</button>
     <h3>Screen privacy</h3>
     <div class="fine" id="s-auth-status">Screen capture asks every time.</div>
@@ -134,6 +149,23 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <button type="button" id="s-revoke">Revoke active screen authorization</button>
     <label>Computer control</label><div class="fine" id="s-control-status">No computer-control permission is active.</div>
     <button type="button" id="s-control-revoke" hidden>Stop and revoke computer control</button>
+    <h3>Voice</h3>
+    <label><input type="checkbox" id="v-wake"> Listen for the wake word</label>
+    <div class="fine">While this is on, the microphone stays open and a red dot shows on the orb. The wake word is detected on this computer.</div>
+    <label for="v-phrase">Wake phrase</label><input id="v-phrase" autocomplete="off" spellcheck="false">
+    <label for="v-sensitivity">Wake sensitivity</label>
+    <select id="v-sensitivity"><option value="low">Low: fewer false wakes</option><option value="medium">Medium</option><option value="high">High: wakes more easily</option></select>
+    <label for="v-microphone">Microphone</label><select id="v-microphone"></select>
+    <label for="v-recognizer">Turn speech into text with</label>
+    <select id="v-recognizer"><option value="gemini">Gemini: more accurate, sends what you say after waking</option><option value="windows">Windows: stays on this computer, less accurate</option></select>
+    <label for="v-followup">Follow up without the wake word for</label>
+    <select id="v-followup"><option value="0">Off: one request at a time</option><option value="5">5 seconds</option><option value="8">8 seconds</option><option value="15">15 seconds</option><option value="30">30 seconds</option></select>
+    <label><input type="checkbox" id="v-spoken"> Read replies aloud</label>
+    <label for="v-voice">Voice</label><select id="v-voice"></select>
+    <label for="v-rate">Speaking speed</label>
+    <select id="v-rate"><option value="0.75">Slower</option><option value="1">Normal</option><option value="1.25">Faster</option><option value="1.5">Much faster</option></select>
+    <label for="v-barge">While Primus is speaking, stop when it hears</label>
+    <select id="v-barge"><option value="phrase">The wake phrase</option><option value="speech">Any speech (use headphones)</option></select>
     <div class="row">
       <button type="button" id="s-remove">Remove key</button>
       <button value="cancel">Cancel</button>
@@ -178,7 +210,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   const ICON_DELETE = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>';
 
   let state = {conversations: [], messages: [], busy: false, partial: "", model: "", hasKey: false};
-  let live = null, frame = 0, toastTimer = 0;
+  let live = null, frame = 0, toastTimer = 0, sent = null;
   let desktop = {hotkey: "Ctrl+Shift+Space", orb: true, activation: "prompt", error: null};
   function shortcutFrom(e) {
     const mods = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Win"].filter(Boolean);
@@ -187,14 +219,23 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   }
 
   // Markdown is built as DOM nodes with textContent: model text is never parsed as HTML.
+  // Links open in the user's browser; the address shows on hover.
+  function link(text, url) {
+    const a = el("a", "", text);
+    a.href = "#";
+    a.title = url;
+    a.onclick = e => { e.preventDefault(); post({type: "openLink", url}); };
+    return a;
+  }
   function inline(parent, text) {
-    const re = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)/g;
+    const re = /(`[^`\n]+`)|(\*\*[^\n]+?\*\*)|(\*[^*\s][^*\n]*?\*)|\[([^\]\n]+)\]\((https:\/\/[^\s)]+)\)/g;
     let last = 0, m;
     while ((m = re.exec(text))) {
       parent.append(text.slice(last, m.index));
       if (m[1]) parent.append(el("code", "", m[1].slice(1, -1)));
       else if (m[2]) parent.append(el("strong", "", m[2].slice(2, -2)));
-      else parent.append(el("em", "", m[3].slice(1, -1)));
+      else if (m[3]) parent.append(el("em", "", m[3].slice(1, -1)));
+      else parent.append(link(m[4], m[5]));
       last = re.lastIndex;
     }
     parent.append(text.slice(last));
@@ -340,14 +381,18 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-hotkey-error").textContent = desktop.error || "";
     $("s-activation").value = desktop.activation;
     $("s-orb").checked = desktop.orb;
+    $("s-popups").checked = desktop.closePopups !== false;
+    $("s-search").checked = desktop.webSearch !== false;
     $("s-capture-duration").value = desktop.captureDuration || "ask";
     $("s-custom-minutes").value = desktop.customMinutes || 10;
     updateAuthorization();
+    fillVoice();
+    post({type: "voiceDevices"});
     d.returnValue = "";
     d.onclose = () => {
       if (d.returnValue === "ok") {
         post({type: "settings", model: $("s-model").value, key: $("s-key").value});
-        post({type: "desktop", hotkey: $("s-hotkey").value, orb: $("s-orb").checked, activation: $("s-activation").value, captureDuration: $("s-capture-duration").value, customMinutes: Number($("s-custom-minutes").value)});
+        post({type: "desktop", hotkey: $("s-hotkey").value, orb: $("s-orb").checked, closePopups: $("s-popups").checked, webSearch: $("s-search").checked, activation: $("s-activation").value, captureDuration: $("s-capture-duration").value, customMinutes: Number($("s-custom-minutes").value), voice: voiceChoices()});
       }
       $("s-key").value = "";
     };
@@ -364,6 +409,56 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     if (!rows.length) rows.push(el("li", "", "None yet."));
     $("folder-list").replaceChildren(...rows);
   }
+  const VOICE_TEXT = {
+    standby: m => `Waiting for “${m.phrase}”. The microphone is on.`,
+    listening: () => "Listening…",
+    followup: () => "Listening for a follow-up…",
+    transcribing: () => "Working out what you said…",
+    thinking: () => "Thinking…",
+    speaking: () => "Speaking…",
+    confirming: () => "Waiting for your click on screen.",
+    unavailable: () => "Microphone unavailable. Trying again if the wake word is on."
+  };
+  let voice = {state: "off", microphone: false, phrase: ""};
+  function showVoice() {
+    const text = VOICE_TEXT[voice.state];
+    $("voice-bar").hidden = !text && !voice.microphone;
+    $("voice-bar").classList.toggle("mic", !!voice.microphone);
+    $("voice-text").textContent = (text ? text(voice) : "The microphone is on.") + (voice.microphone || voice.state === "off" ? "" : " Microphone off.");
+    const talking = !["off", "standby", "unavailable"].includes(voice.state);
+    $("voice-end").hidden = !talking;
+    $("voice-hush").hidden = voice.state !== "speaking";
+    $("talk").classList.toggle("on", talking && !!voice.microphone);
+  }
+  function choices(select, names, chosen, fallback) {
+    select.replaceChildren(new Option(fallback, ""));
+    for (const name of names) select.add(new Option(name, name));
+    if (chosen && !names.includes(chosen)) select.add(new Option(chosen + " (not connected)", chosen));
+    select.value = chosen || "";
+  }
+  let devices = {microphones: [], voices: []};
+  function fillVoice() {
+    const v = desktop.voice || {};
+    $("v-wake").checked = !!v.wake;
+    $("v-phrase").value = v.phrase || "Hey Primus";
+    $("v-sensitivity").value = v.sensitivity || "medium";
+    $("v-recognizer").value = v.recognizer || "gemini";
+    $("v-followup").value = String(v.followUp ?? 8);
+    $("v-spoken").checked = v.spoken !== false;
+    $("v-rate").value = String(v.rate || 1);
+    $("v-barge").value = v.bargeIn || "phrase";
+    fillDevices();
+  }
+  function fillDevices() {
+    const v = desktop.voice || {};
+    choices($("v-microphone"), devices.microphones, v.microphone, "Windows default");
+    choices($("v-voice"), devices.voices, v.voice, "Windows default");
+  }
+  function voiceChoices() {
+    return {wake: $("v-wake").checked, phrase: $("v-phrase").value.trim(), sensitivity: $("v-sensitivity").value,
+      microphone: $("v-microphone").value, recognizer: $("v-recognizer").value, followUp: Number($("v-followup").value),
+      spoken: $("v-spoken").checked, voice: $("v-voice").value, rate: Number($("v-rate").value), bargeIn: $("v-barge").value};
+  }
   function updateAuthorization() {
     const seconds = Number(desktop.authorizationRemaining || 0);
     $("s-auth-status").textContent = seconds > 0 ? `Temporary authorization active: ${Math.ceil(seconds / 60)} minute(s) remaining. Captures occur only after you ask.` : "No temporary authorization. Primus asks before each capture.";
@@ -372,7 +467,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-control-revoke").hidden = !control;
   }
   function send() {
-    const text = $("input").value;
+    const text = sent = $("input").value;
     if (!state.busy && text.trim()) post({type: wantsScreen(text) ? "inspect" : "send", text});
   }
   function wantsScreen(text) {
@@ -388,7 +483,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   function receive(m) {
     if (m.type === "state") { state = m; render(); }
     else if (m.type === "delta") { state.partial += m.text; if (!frame) frame = requestAnimationFrame(paintLive); }
-    else if (m.type === "accepted") { $("input").value = ""; grow(); composer(); }
+    else if (m.type === "accepted") { if ($("input").value === sent) { $("input").value = ""; grow(); composer(); } sent = null; }
     else if (m.type === "needKey") { toast("Add your Gemini API key to start chatting."); openSettings(); }
     else if (m.type === "permissionDenied") toast("No screenshot was captured or sent.");
     else if (m.type === "notice") toast(m.text);
@@ -400,10 +495,15 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       if ([...select.options].some(o => o.value === selected)) select.value = selected;
       if ((!m.apps || !m.apps.length) && select.dataset.asked) toast("No supported open app windows found. Open an app and refresh the list.");
     }
+    else if (m.type === "voice") { voice = m; showVoice(); }
+    else if (m.type === "voiceDevices") { devices = m; fillDevices(); }
     else if (m.type === "folders") showFolders(m.folders || []);
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
 
+  $("talk").onclick = () => post({type: "voice", action: "talk"});
+  $("voice-end").onclick = () => post({type: "voice", action: "end"});
+  $("voice-hush").onclick = () => post({type: "voice", action: "hush"});
   $("new").onclick = () => { post({type: "new"}); $("input").focus(); };
   $("search").oninput = e => post({type: "search", term: e.target.value});
   $("open-settings").onclick = openSettings;
@@ -420,9 +520,10 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   $("s-remove").onclick = () => { $("settings").close(); post({type: "removeKey"}); };
   $("toggle").onclick = () => document.body.classList.toggle("closed");
   $("send").onclick = () => state.busy ? post({type: "stop"}) : send();
-  $("inspect").onclick = () => { if (!state.busy) post({type:"inspect",text:$ ("input").value.trim() || "What's on my screen?"}); };
+  $("inspect").onclick = () => { sent = $("input").value; if (!state.busy) post({type:"inspect",text:$ ("input").value.trim() || "What's on my screen?"}); };
   $("computer-target-refresh").onclick = () => { $("computer-target").dataset.asked = "1"; post({type:"computerTargets"}); };
   $("computer").onclick = () => {
+    sent = $("input").value;
     if (!state.busy && $("input").value.trim()) post({type:"computer",text:$ ("input").value.trim(),target:$ ("computer-target").value});
   };
   $("s-control-revoke").onclick = () => post({type:"desktop",revokeControlAuthorization:true});
