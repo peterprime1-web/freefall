@@ -664,7 +664,7 @@ fn local_dir() -> Option<PathBuf> {
 
 /// Startup trail in `%LOCALAPPDATA%\Primus\startup.log`. Never holds chat
 /// text or the key.
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     if let Some(dir) = local_dir()
         && fs::create_dir_all(&dir).is_ok()
         && let Ok(mut file) = fs::OpenOptions::new()
@@ -3962,6 +3962,7 @@ fn start() -> Result<(), String> {
         resize(hwnd, &main.controller);
         resize(prompt_window, &prompt.controller);
 
+        provider::warm();
         let settings = load_settings();
         let mut shortcut = Shortcut::default();
         let shortcut_error = shortcut.set(&mut SystemKeys(hwnd), settings.hotkey.clone()).err();

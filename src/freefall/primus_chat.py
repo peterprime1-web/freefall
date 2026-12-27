@@ -19,6 +19,7 @@ from urllib.parse import quote
 import httpx
 
 from .config import DEFAULT_BASE_URLS
+from .providers._http import client
 from .providers.base import Frame, Message, ProviderError
 from .providers.gemini import GeminiProvider
 
@@ -206,6 +207,9 @@ async def response_events(
 
 
 async def _run() -> int:
+    # Primus may start this ahead of a request: do the slow setup (loading
+    # certificates) before waiting for it.
+    client(DEFAULT_BASE_URLS["gemini"])
     raw = sys.stdin.buffer.read(MAX_INPUT + 1)
     async for event in response_events(raw):
         sys.stdout.write(json.dumps(event, ensure_ascii=True, separators=(",", ":")) + "\n")
