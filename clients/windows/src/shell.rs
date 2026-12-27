@@ -114,7 +114,7 @@ const TASKS: usize = 14;
 const WM_TASK_CONTROL: u32 = WM_APP + 13;
 const WM_TASK_CONTROL_STOP: u32 = WM_APP + 14;
 /// Watches a task's computer control until it ends.
-const TASK_TIMER: usize = 4;
+const TASK_TIMER: usize = 5;
 /// Held by whichever file request is running.
 pub(crate) static FILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
