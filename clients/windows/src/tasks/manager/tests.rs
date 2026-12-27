@@ -34,6 +34,14 @@ impl Tools for Fake {
         lock(&self.saved).push((name.into(), content.into()));
         Ok(format!("Saved {name}."))
     }
+    fn files(&self, request: &str, _: &Arc<AtomicBool>) -> Result<String, String> {
+        lock(&self.opened).push(format!("files: {request}"));
+        Ok("Found two files.".into())
+    }
+    fn control(&self, instruction: &str, _: &Arc<AtomicBool>) -> Result<String, String> {
+        lock(&self.opened).push(instruction.into());
+        Ok("Typed it.".into())
+    }
 }
 
 fn fake(replies: &[Result<&str, &str>]) -> Fake {
@@ -281,4 +289,105 @@ fn the_worker_thread_runs_what_is_created() {
     }
     assert_eq!(manager.get(id).unwrap().state, State::Completed);
     manager.shutdown();
+}
+
+#[test]
+fn a_follow_up_step_adds_to_the_plan() {
+    let manager = manager();
+    let task = manager.create("dig in").unwrap();
+    let tools = fake(&[
+        Ok(r#"{"steps":[{"action":"search","detail":"topic"},{"action":"more","detail":"gaps"}]}"#),
+        Ok("first findings"),
+        Ok(r#"{"steps":[{"action":"think","detail":"write up"}]}"#),
+        Ok("final answer"),
+    ]);
+    manager.run_next(&tools);
+    let done = manager.get(task.id).unwrap();
+    assert_eq!(done.steps.len(), 3);
+    assert_eq!(done.result.as_deref(), Some("final answer"));
+}
+
+#[test]
+fn files_run_and_app_control_waits_for_approval() {
+    let manager = manager();
+    let task = manager.create("note my files").unwrap();
+    let tools = fake(&[Ok(
+        r#"{"steps":[{"action":"files","detail":"list pdfs"},{"action":"control","detail":"In Notepad type the list"}]}"#,
+    )]);
+    manager.run_next(&tools);
+    assert_eq!(*lock(&tools.opened), ["files: list pdfs"]);
+    assert!(manager.get(task.id).unwrap().waiting.unwrap().contains("Notepad"));
+    assert_eq!(manager.take_finished()[0].state, State::Pending);
+    manager.allow(task.id).unwrap();
+    manager.run_next(&tools);
+    assert!(lock(&tools.opened)[1].contains("Found two files."));
+    assert_eq!(manager.get(task.id).unwrap().state, State::Completed);
+}
+
+#[test]
+fn a_reminder_waits_for_its_time_and_repeats_daily() {
+    let manager = manager();
+    let later = Schedule {
+        run_at: Some(now() + DAY),
+        daily: false,
+    };
+    let future = manager.schedule("Remind me to rest", later).unwrap();
+    let tools = fake(&[]);
+    assert!(!manager.run_next(&tools), "not due yet");
+    let past = Schedule {
+        run_at: Some(now() - 1_000),
+        daily: true,
+    };
+    let due = manager.schedule("Remind me to stretch", past).unwrap();
+    assert!(manager.run_next(&tools));
+    assert_eq!(
+        manager.get(due.id).unwrap().result.as_deref(),
+        Some("Remind me to stretch")
+    );
+    assert!(lock(&tools.asked).is_empty(), "no model call for a reminder");
+    let list = manager.list().unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(list[0].daily && list[0].run_at.unwrap() > now());
+    assert_eq!(list[0].state, State::Pending);
+    manager.cancel(list[0].id).unwrap();
+    assert_eq!(manager.list().unwrap().len(), 3, "cancelling ends the series");
+    assert_eq!(manager.get(future.id).unwrap().state, State::Pending);
+}
+
+#[test]
+fn a_restart_keeps_future_schedules_and_holds_missed_ones() {
+    let database = Database::new("schedules");
+    let (ahead, missed);
+    {
+        let manager = database.open();
+        let at = |t| Schedule {
+            run_at: Some(t),
+            daily: false,
+        };
+        ahead = manager.schedule("Remind me later", at(now() + DAY)).unwrap().id;
+        missed = manager.schedule("Remind me earlier", at(now() - DAY)).unwrap().id;
+    }
+    let manager = database.open();
+    assert_eq!(manager.get(ahead).unwrap().waiting, None);
+    assert_eq!(
+        manager.get(missed).unwrap().waiting.as_deref(),
+        Some(crate::tasks::store::MISSED)
+    );
+    assert!(!manager.run_next(&fake(&[])));
+}
+
+#[test]
+fn a_table_from_the_first_release_gains_the_new_columns() {
+    let database = Database::new("migrate");
+    std::fs::create_dir_all(&database.0).unwrap();
+    let db = rusqlite::Connection::open(database.0.join("tasks.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, state TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', steps TEXT NOT NULL DEFAULT '[]', result TEXT, error TEXT, waiting TEXT, hidden INTEGER NOT NULL DEFAULT 0);
+         INSERT INTO tasks(description,created_at,updated_at,state,result) VALUES('old',1,1,'completed','kept');",
+    )
+    .unwrap();
+    drop(db);
+    let manager = database.open();
+    assert_eq!(manager.list().unwrap()[0].result.as_deref(), Some("kept"));
+    manager.create("new").unwrap();
 }

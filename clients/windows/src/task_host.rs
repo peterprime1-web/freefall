@@ -1,12 +1,15 @@
 //! The Windows side of background tasks: the same Gemini provider and key as
 //! the chat, the Start menu for apps, and new files in Documents\Primus.
+use crate::file_host::{self, FileHost, Note, RecycleBin};
+use crate::files::assistant::{Host, Memory, Session};
 use crate::provider::{self, ChatMessage, Event};
 use crate::{shell, tasks};
 use std::{
-    path::PathBuf,
+    cell::RefCell,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -16,6 +19,31 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct TaskTools;
+
+/// The file assistant as a task sees it: its confirmations stay, but it does
+/// not open files over whatever the user is doing.
+struct Background<'a>(FileHost<'a>);
+
+impl Host for Background<'_> {
+    fn ask(&self, prompt: String) -> Result<String, String> {
+        self.0.ask(prompt)
+    }
+    fn confirm(&self, title: &str, text: &str) -> bool {
+        self.0.confirm(&format!("Background task: {title}"), text)
+    }
+    fn progress(&self, text: &str) {
+        self.0.progress(text);
+    }
+    fn show(&self, text: &str) {
+        self.0.show(text);
+    }
+    fn stopped(&self) -> bool {
+        self.0.stopped()
+    }
+    fn open(&self, _: &Path) -> Result<(), String> {
+        Err("Background tasks do not open files. Ask me in the chat to open it.".into())
+    }
+}
 
 impl tasks::Tools for TaskTools {
     fn ask(&self, prompt: &str, search: bool, stop: &Arc<AtomicBool>) -> Result<String, String> {
@@ -79,5 +107,72 @@ impl tasks::Tools for TaskTools {
         let dir = PathBuf::from(home).join("Documents").join("Primus");
         let path = tasks::save_new(&dir, name, content).map_err(|e| format!("Could not save {name}: {e}"))?;
         Ok(format!("Saved to {}.", path.display()))
+    }
+
+    fn files(&self, request: &str, stop: &Arc<AtomicBool>) -> Result<String, String> {
+        // COM, for the Recycle Bin.
+        crate::win::init()?;
+        let access = shell::allowed_folders();
+        if access.roots().is_empty() {
+            return Err("No folders are allowed yet. Add them under Folders, then retry.".into());
+        }
+        let dir = shell::local_dir().ok_or("Could not find the application data folder.")?;
+        // One file request at a time, from the chat or from a task.
+        let _files = shell::FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (epoch, done, stop) = (epoch.clone(), done.clone(), stop.clone());
+            thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if stop.load(Ordering::SeqCst) {
+                        epoch.store(1, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        let shown = RefCell::new(String::new());
+        let ask = |prompt: String| self.ask(&prompt, false, stop);
+        let note = |note: Note| {
+            if let Note::Show(text) = note {
+                shown.borrow_mut().push_str(&text);
+            }
+        };
+        let host = Background(FileHost {
+            epoch,
+            token: 0,
+            ask: &ask,
+            note: &note,
+        });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let mut memory = Memory::default();
+        let reply = Session {
+            access: &access,
+            host: &host,
+            trash: &RecycleBin,
+            journal: &dir.join("file-history.json"),
+            now,
+            offset: file_host::utc_offset(),
+            memory: &mut memory,
+            changed: false,
+        }
+        .run(request);
+        done.store(true, Ordering::SeqCst);
+        let _ = watcher.join();
+        let reply = reply?.ok_or("The file assistant did not take this as a file request.")?;
+        let mut text = shown.into_inner();
+        text.push_str(&reply);
+        // A task cannot answer a question back.
+        if memory.question.is_some() {
+            return Err(format!("It needs more detail: {text}"));
+        }
+        Ok(text)
+    }
+
+    fn control(&self, instruction: &str, stop: &Arc<AtomicBool>) -> Result<String, String> {
+        shell::control_for_task(instruction, stop)
     }
 }

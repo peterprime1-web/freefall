@@ -8,17 +8,20 @@
 //!
 //! The model never supplies anything that is executed as written: a plan may
 //! only name the actions in [`model::Action`], and there is none that runs a
-//! command, deletes, overwrites or sends. New execution tools are added as an
+//! command. File changes go through the file assistant and app control through
+//! computer control, each with its own confirmations. New tools are added as an
 //! `Action` (saying whether it needs approval) and a method of
 //! [`manager::Tools`].
 
 pub mod manager;
 pub mod model;
 pub mod planner;
+pub mod schedule;
 pub mod store;
 
 pub use manager::{Manager, Tools};
 pub use model::{Action, State, Step, Task, from_request};
+pub use schedule::Schedule;
 
 use std::{io::Write, path::Path, path::PathBuf};
 

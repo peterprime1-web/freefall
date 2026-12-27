@@ -93,6 +93,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
 #task-new{display:flex;gap:8px;align-items:flex-end}
 #task-text{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-height:60px}
 #task-new button,.task-actions button{border:1px solid var(--line);background:var(--bg)}
+#task-when{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--dim);flex-wrap:wrap}
+#task-at{width:auto;padding:4px 8px}
 #task-list{flex:1;overflow-y:auto;min-height:0}
 .task{border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:8px}
 .task>button{display:block;width:100%;text-align:left;border-radius:12px;padding:8px 12px}
@@ -154,7 +156,11 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <textarea id="task-text" rows="3" maxlength="2000" placeholder="Describe a task to run in the background" aria-label="New task"></textarea>
     <button id="task-add">Add</button>
   </form>
-  <div class="fine">Tasks can write, research, save new files to Documents\Primus and open apps (which asks first). They cannot delete or send anything.</div>
+  <div id="task-when">
+    <label for="task-at">Run at</label><input type="datetime-local" id="task-at">
+    <label><input type="checkbox" id="task-daily"> Every day</label>
+  </div>
+  <div class="fine">Tasks can research and write, work with files in your allowed folders, and open or control apps. File changes and app control ask you first. Leave “Run at” empty to start now; scheduled tasks run while Primus is open.</div>
   <div id="task-list" aria-live="polite"></div>
 </section>
 <div id="toast" role="status" hidden></div>
@@ -507,7 +513,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   // Task text and results are only ever set as text, never parsed as HTML.
   function showTasks() {
     const held = tasks.filter(t => t.waiting).length;
-    const active = tasks.filter(t => t.state === "running" || (t.state === "pending" && !t.waiting)).length;
+    const active = tasks.filter(t => t.state === "running" || (t.state === "pending" && !t.waiting && !(t.runAt > Date.now()))).length;
     $("tasks-label").textContent = held ? `Tasks (${held} waiting for you)` : active ? `Tasks (${active} active)` : "Tasks";
     const list = $("task-list");
     if (!tasks.length) { list.replaceChildren(node("div", "No tasks yet.", "fine")); return; }
@@ -515,7 +521,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       const card = node("div", undefined, "task"), head = node("button");
       head.type = "button";
       head.setAttribute("aria-expanded", String(openTask === t.id));
-      const status = t.waiting ? "Waiting for you" : `${STATES[t.state] || t.state}${t.state === "running" ? `, ${t.progress}%` : ""}`;
+      const when = t.state === "pending" && t.runAt ? new Date(t.runAt).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "";
+      const status = t.waiting ? "Waiting for you" : when ? `Scheduled for ${when}${t.daily ? ", every day" : ""}` : `${STATES[t.state] || t.state}${t.state === "running" ? `, ${t.progress}%` : ""}`;
       head.append(node("span", `#${t.id} ${t.description}`, "title"), node("span", status, "state" + (t.state === "failed" ? " failed" : t.waiting ? " held" : "")));
       if (t.state === "running") {
         const bar = node("progress"); bar.max = 100; bar.value = t.progress;
@@ -585,7 +592,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "voiceDevices") { devices = m; fillDevices(); }
     else if (m.type === "folders") showFolders(m.folders || []);
     else if (m.type === "tasks") { tasks = m.tasks || []; showTasks(); }
-    else if (m.type === "taskCreated") $("task-text").value = "";
+    else if (m.type === "taskCreated") { $("task-text").value = ""; $("task-at").value = ""; $("task-daily").checked = false; }
     else if (m.type === "openTasks") openTasks();
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
@@ -601,7 +608,11 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   $("tasks").onkeydown = e => { if (e.key === "Escape") $("tasks-close").click(); };
   $("task-new").onsubmit = e => {
     e.preventDefault();
-    if ($("task-text").value.trim()) post({type: "task", action: "create", text: $("task-text").value});
+    if (!$("task-text").value.trim()) return;
+    const request = {type: "task", action: "create", text: $("task-text").value};
+    if ($("task-at").value) request.runAt = new Date($("task-at").value).getTime();
+    if ($("task-daily").checked) request.daily = true;
+    post(request);
   };
   $("task-text").onkeydown = e => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("task-new").requestSubmit(); }

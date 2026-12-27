@@ -41,7 +41,7 @@ use std::{
     sync::mpsc::{self, Receiver, Sender},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -110,6 +110,28 @@ const WAKE_WORD: usize = 11;
 const MUTE: usize = 12;
 const HUSH: usize = 13;
 const TASKS: usize = 14;
+/// A background task wants the computer, or no longer does.
+const WM_TASK_CONTROL: u32 = WM_APP + 13;
+const WM_TASK_CONTROL_STOP: u32 = WM_APP + 14;
+/// Watches a task's computer control until it ends.
+const TASK_TIMER: usize = 4;
+/// Held by whichever file request is running.
+pub(crate) static FILES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// A task's instruction waiting for the window thread.
+static CONTROL_REQUEST: std::sync::Mutex<Option<(String, Sender<ControlReply>)>> = std::sync::Mutex::new(None);
+
+enum ControlReply {
+    Busy,
+    Done(Result<String, String>),
+}
+
+/// Computer control running for a background task.
+struct TaskControl {
+    mark: usize,
+    reply: Sender<ControlReply>,
+    succeeded: bool,
+}
 /// A background task changed; sent by its worker thread.
 const WM_TASKS: u32 = WM_APP + 12;
 
@@ -227,6 +249,9 @@ struct App {
     voice_reply: Option<(usize, usize)>,
     /// None if its database could not be opened.
     tasks: Option<Arc<tasks::Manager>>,
+    task_control: Option<TaskControl>,
+    /// Finished tasks still to be written into the chat.
+    task_posts: Vec<(String, String)>,
     locked: bool,
 }
 
@@ -470,6 +495,8 @@ fn pause_voice(app: &App) {
 fn refresh_orb() {
     with_app(|app| {
         voice_sync(app);
+        task_control_sync(app);
+        post_tasks(app);
         let mut prompt_open = false;
         with_ui(|ui| prompt_open = visible(ui.prompt.hwnd));
         let state = Orb::from_facts(Facts {
@@ -532,7 +559,7 @@ fn folders_file() -> Option<PathBuf> {
 }
 
 /// Read each time, so removing a folder applies at once.
-fn allowed_folders() -> Access {
+pub(crate) fn allowed_folders() -> Access {
     folders_file().map(|f| Access::load(&f)).unwrap_or_default()
 }
 
@@ -580,6 +607,7 @@ fn run_files(
     let worker_tx = tx.clone();
     let launched = thread::Builder::new().name("primus-files".into()).spawn(move || {
         let mut changed = false;
+        let _files = FILES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let result = (|| {
             // COM, for the Recycle Bin.
             crate::win::init()?;
@@ -658,7 +686,7 @@ fn save_settings(settings: &Settings) -> Result<(), String> {
         .map_err(Into::into)
 }
 
-fn local_dir() -> Option<PathBuf> {
+pub(crate) fn local_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Primus"))
 }
 
@@ -717,19 +745,162 @@ fn tasks_json(manager: &tasks::Manager) -> serde_json::Value {
     }
 }
 
-/// Refreshes the Task Manager and says when a task has finished.
-fn tasks_changed() {
+/// Refreshes the Task Manager, and tells the user what finished or is asking.
+fn tasks_changed(hwnd: HWND) {
     with_app(|app| {
         let Some(manager) = app.tasks.clone() else { return };
-        with_ui(|ui| {
-            post(&ui.main, &tasks_json(&manager));
-            for done in manager.take_finished() {
-                let what: String = done.description.chars().take(60).collect();
-                let text = format!("Task {} {}: {what}", done.id, done.state.name());
-                post(&ui.main, &serde_json::json!({"type":"notice","text":text}));
+        with_ui(|ui| post(&ui.main, &tasks_json(&manager)));
+        for event in manager.take_finished() {
+            let what: String = event.description.chars().take(60).collect();
+            let (title, chat) = match event.state {
+                tasks::State::Pending => ("needs you", false),
+                tasks::State::Completed => ("finished", true),
+                tasks::State::Failed => ("failed", true),
+                tasks::State::Running | tasks::State::Cancelled => continue,
+            };
+            let title = format!("Task {} {title}", event.id);
+            let detail = if event.text.is_empty() {
+                what.clone()
+            } else {
+                event.text.clone()
+            };
+            floating::notify(hwnd, &title, &detail);
+            with_ui(|ui| {
+                let notice = serde_json::json!({"type":"notice","text":format!("{title}: {what}")});
+                post(&ui.main, &notice);
+            });
+            if chat {
+                let mut reply: String = event.text.chars().take(4_000).collect();
+                if reply.is_empty() {
+                    reply = "Done.".into();
+                }
+                app.task_posts.push((format!("{title}: {what}"), reply));
             }
+        }
+    });
+    refresh_orb();
+}
+
+/// Writes finished tasks into the chat once nothing else is using it.
+fn post_tasks(app: &mut App) {
+    if app.chat.is_busy() || app.voice_reply.is_some() || app.task_control.is_some() || app.pending.is_some() {
+        return;
+    }
+    for (said, reply) in std::mem::take(&mut app.task_posts) {
+        for action in app.chat.answered(&said, &reply, &app.host) {
+            // The main window only, and the message box is left alone.
+            if let Action::Emit(value) = action
+                && value["type"] != "accepted"
+            {
+                with_ui(|ui| post(&ui.main, &value));
+            }
+        }
+    }
+}
+
+/// For a task's worker thread: does `instruction` with computer control and
+/// waits for it to end.
+pub(crate) fn control_for_task(instruction: &str, stop: &Arc<std::sync::atomic::AtomicBool>) -> Result<String, String> {
+    let window = MAIN_WINDOW.load(Ordering::SeqCst);
+    let tell = |message| {
+        // SAFETY: posting to a closed window only fails.
+        let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), message, WPARAM(0), LPARAM(0)) };
+    };
+    loop {
+        let (reply, answer) = mpsc::channel();
+        if let Ok(mut request) = CONTROL_REQUEST.lock() {
+            *request = Some((instruction.to_string(), reply));
+        }
+        tell(WM_TASK_CONTROL);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                tell(WM_TASK_CONTROL_STOP);
+                return Err("Cancelled.".into());
+            }
+            match answer.recv_timeout(Duration::from_millis(200)) {
+                Ok(ControlReply::Done(result)) => return result,
+                Ok(ControlReply::Busy) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Computer control stopped.".into()),
+            }
+        }
+        // Something else is using the computer: wait for it.
+        for _ in 0..20 {
+            if stop.load(Ordering::SeqCst) {
+                return Err("Cancelled.".into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn start_task_control(hwnd: HWND) {
+    let Some((instruction, reply)) = CONTROL_REQUEST.lock().ok().and_then(|mut r| r.take()) else {
+        return;
+    };
+    let (mut busy, mut key, mut mark, mut previous) = (true, false, 0, 0);
+    with_app(|app| {
+        busy = app.chat.is_busy()
+            || app.capturing
+            || app.paused
+            || app.locked
+            || app.control_awaiting
+            || app.control_executing
+            || app.task_control.is_some();
+        key = app.host.api_key().is_some();
+        mark = app.chat.turn_count();
+        previous = app.previous;
+    });
+    if busy || APPROVING.get() || CONTROL_APPROVING.get() {
+        let _ = reply.send(ControlReply::Busy);
+        return;
+    }
+    if !key {
+        let _ = reply.send(ControlReply::Done(Err("Add your Gemini API key in Settings.".into())));
+        return;
+    }
+    // The first line names the app; what follows is only text to use.
+    let request = instruction.lines().next().unwrap_or_default();
+    let target = find_computer_target(request)
+        .ok()
+        .or_else(|| open_apps().iter().any(|a| a.window == previous).then_some(previous))
+        .map(|w| w.to_string())
+        .unwrap_or_default();
+    with_app(|app| {
+        app.task_control = Some(TaskControl {
+            mark,
+            reply,
+            succeeded: false,
         });
     });
+    // SAFETY: a repeating timer on our own window, stopped when control ends.
+    unsafe { SetTimer(Some(hwnd), TASK_TIMER, 500, None) };
+    ask_computer(hwnd, &instruction, &target, false);
+}
+
+/// Answers the waiting task once computer control has ended, however it did.
+fn task_control_sync(app: &mut App) {
+    if app.task_control.is_none()
+        || app.chat.is_busy()
+        || app.pending_computer.is_some()
+        || app.pending_plan.is_some()
+        || APPROVING.get()
+        || CONTROL_APPROVING.get()
+    {
+        return;
+    }
+    let Some(control) = app.task_control.take() else { return };
+    let said = app.chat.reply_after(control.mark).to_string();
+    // Computer control reports a part-done task as an answer, not an error.
+    let unfinished = said.contains("task is not finished") || said.contains("could not plan the next steps");
+    let result = if control.succeeded && !unfinished {
+        Ok(said)
+    } else if said.is_empty() {
+        Err("Computer control did not complete.".into())
+    } else {
+        Err(said)
+    };
+    let _ = control.reply.send(ControlReply::Done(result));
 }
 
 /// A request from the Task Manager panel.
@@ -744,7 +915,23 @@ fn task_request(request: &serde_json::Value) {
         };
         let id = request["id"].as_i64().unwrap_or_default();
         let done = match request["action"].as_str().unwrap_or_default() {
-            "create" => manager.create(request["text"].as_str().unwrap_or_default()).map(|_| ()),
+            "create" => {
+                let mut text = request["text"].as_str().unwrap_or_default().to_string();
+                let mut when = tasks::Schedule {
+                    run_at: request["runAt"].as_i64(),
+                    daily: request["daily"].as_bool() == Some(true),
+                };
+                if when.run_at.is_none() {
+                    let (rest, read) = tasks::schedule::split(&text, tasks::store::now(), file_host::utc_offset());
+                    text = rest;
+                    when.run_at = read.run_at;
+                    when.daily |= read.daily;
+                }
+                if when.daily && when.run_at.is_none() {
+                    when.run_at = Some(tasks::store::now());
+                }
+                manager.schedule(&text, when).map(|_| ())
+            }
             "cancel" => manager.cancel(id),
             "allow" if app.control_executing => {
                 Err("Primus is controlling the computer. Allow this once it has finished.".into())
@@ -765,22 +952,48 @@ fn task_request(request: &serde_json::Value) {
     });
 }
 
-/// "Task: ..." or "in the background, ..." in a message starts a task.
+/// "14:05 on 2026-12-27", in local time.
+fn local_time(ms: i64) -> String {
+    let local = ms / 1000 + file_host::utc_offset();
+    let (year, month, day) = crate::files::assistant::date(local);
+    let minutes = local.rem_euclid(86_400) / 60;
+    format!(
+        "{:02}:{:02} on {year:04}-{month:02}-{day:02}",
+        minutes / 60,
+        minutes % 60
+    )
+}
+
+/// "Task: ...", "in the background, ..." or "remind me ..." starts a task.
 fn background_task(hwnd: HWND, text: &str, from_prompt: bool) -> bool {
-    let Some(description) = tasks::from_request(text) else {
+    let (timeless, when) = tasks::schedule::split(text, tasks::store::now(), file_host::utc_offset());
+    let Some(description) = tasks::from_request(&timeless) else {
         return false;
     };
+    // "Remind me what we said" is a question, not a reminder.
+    let lower = description.to_lowercase();
+    if lower.starts_with("remind me") && !lower.starts_with("remind me to ") && when.run_at.is_none() {
+        return false;
+    }
     let mut handled = false;
     with_app(|app| {
         let Some(manager) = app.tasks.clone() else { return };
         if app.chat.is_busy() || app.capturing {
             return;
         }
-        let reply = match manager.create(&description) {
-            Ok(task) => format!(
-                "Task {} is queued. I will work on it in the background; open Tasks to follow it.",
-                task.id
-            ),
+        let reply = match manager.schedule(&description, when) {
+            Ok(task) => match task.run_at {
+                Some(at) => format!(
+                    "Task {} is set for {}{}. Keep Primus running; open Tasks to change it.",
+                    task.id,
+                    local_time(at),
+                    if task.daily { ", every day" } else { "" }
+                ),
+                None => format!(
+                    "Task {} is queued. I will work on it in the background; open Tasks to follow it.",
+                    task.id
+                ),
+            },
             Err(e) => e,
         };
         app.from_prompt = from_prompt;
@@ -1917,6 +2130,9 @@ fn drain(app: &mut App, hwnd: HWND) {
                 app.control_executing = false;
                 app.control_awaiting = false;
                 app.control_target_name = None;
+                if let Some(control) = app.task_control.as_mut() {
+                    control.succeeded = result.is_ok();
+                }
                 let mut actions = match result {
                     Ok(text) => {
                         let mut out = app.chat.delta(generation, &text);
@@ -2360,7 +2576,10 @@ fn approve_computer_plan(hwnd: HWND) {
     refresh_orb();
     // An unconfirmed last step is always shown, so nothing is done twice.
     let mut granted = false;
-    with_app(|app| granted = control_granted(app) && !pending.task.unsure);
+    with_app(|app| {
+        // A task's plan is always shown: it may carry text read elsewhere.
+        granted = control_granted(app) && !pending.task.unsure && app.task_control.is_none();
+    });
     if !granted {
         voice_host::confirm("Please check the plan on screen, and click to approve it.");
     }
@@ -3621,7 +3840,26 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_CHAIN => continue_chain(h),
         WM_ROUTE => continue_route(h),
         WM_VOICE => voice_submit(h),
-        WM_TASKS => tasks_changed(),
+        WM_TASKS => tasks_changed(h),
+        WM_TASK_CONTROL => start_task_control(h),
+        WM_TASK_CONTROL_STOP => {
+            with_app(|app| {
+                if app.task_control.is_some() {
+                    let actions = app.chat.handle(r#"{"type":"stop"}"#, &mut app.host);
+                    perform(app, h, actions);
+                }
+            });
+            refresh_orb();
+        }
+        WM_TIMER if w.0 == TASK_TIMER => {
+            let mut over = false;
+            refresh_orb();
+            with_app(|app| over = app.task_control.is_none());
+            if over {
+                // SAFETY: our own timer.
+                let _ = unsafe { KillTimer(Some(h), TASK_TIMER) };
+            }
+        }
         WM_SESSION_CHANGE if !is_prompt && (w.0 == SESSION_LOCK || w.0 == SESSION_UNLOCK) => {
             // A locked computer is not listened to.
             with_app(|app| {
@@ -3963,6 +4201,7 @@ fn start() -> Result<(), String> {
         resize(prompt_window, &prompt.controller);
 
         provider::warm();
+        MAIN_WINDOW.store(hwnd.0 as usize, Ordering::SeqCst);
         let settings = load_settings();
         let mut shortcut = Shortcut::default();
         let shortcut_error = shortcut.set(&mut SystemKeys(hwnd), settings.hotkey.clone()).err();
@@ -4015,6 +4254,8 @@ fn start() -> Result<(), String> {
                 voice_reply: None,
                 locked: false,
                 tasks: open_tasks(hwnd),
+                task_control: None,
+                task_posts: Vec::new(),
             })
         });
         main.view.NavigateToString(&HSTRING::from(PAGE)).map_err(fail)?;

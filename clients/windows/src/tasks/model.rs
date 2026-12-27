@@ -59,22 +59,39 @@ pub enum Action {
     Open,
     /// Save the latest text as a new file in Documents\Primus.
     Save,
+    /// Work with files in the allowed folders, through the file assistant.
+    Files,
+    /// Click and type in an open app, through computer control.
+    Control,
+    /// Look at the results so far and add any further steps needed.
+    More,
+    /// Say the detail to the user.
+    Remind,
 }
 
 impl Action {
+    const ALL: [(Action, &'static str); 8] = [
+        (Action::Think, "think"),
+        (Action::Search, "search"),
+        (Action::Open, "open"),
+        (Action::Save, "save"),
+        (Action::Files, "files"),
+        (Action::Control, "control"),
+        (Action::More, "more"),
+        (Action::Remind, "remind"),
+    ];
+
     pub fn name(self) -> &'static str {
-        match self {
-            Action::Think => "think",
-            Action::Search => "search",
-            Action::Open => "open",
-            Action::Save => "save",
-        }
+        Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Action::Think, Action::Search, Action::Open, Action::Save]
-            .into_iter()
-            .find(|a| a.name() == name)
+        Self::ALL.iter().find(|a| a.1 == name).map(|a| a.0)
+    }
+
+    /// Whether the step's output is text a later step can use.
+    pub fn writes(self) -> bool {
+        matches!(self, Action::Think | Action::Search | Action::Files)
     }
 
     /// What the user is asked to allow before this runs, if anything.
@@ -82,7 +99,9 @@ impl Action {
     pub fn approval(self, detail: &str) -> Option<String> {
         match self {
             Action::Open => Some(format!("Allow Primus to open {detail}?")),
-            Action::Think | Action::Search | Action::Save => None,
+            Action::Control => Some(format!("Allow Primus to use your mouse and keyboard for: {detail}?")),
+            // The file assistant asks before it changes anything.
+            Action::Think | Action::Search | Action::Save | Action::Files | Action::More | Action::Remind => None,
         }
     }
 }
@@ -134,6 +153,9 @@ pub struct Task {
     pub error: Option<String>,
     /// Why a pending task is held until the user says so.
     pub waiting: Option<String>,
+    /// Not to start before this time.
+    pub run_at: Option<i64>,
+    pub daily: bool,
 }
 
 impl Task {
@@ -170,6 +192,8 @@ impl Task {
             "result":self.result,
             "error":self.error,
             "waiting":self.waiting,
+            "runAt":self.run_at,
+            "daily":self.daily,
         })
     }
 }
@@ -178,7 +202,7 @@ impl Task {
 /// "task: ..." or "in the background, ...". Only these openings count, so an
 /// ordinary message is never turned into one.
 pub fn from_request(text: &str) -> Option<String> {
-    const OPENINGS: [&str; 10] = [
+    const OPENINGS: [&str; 11] = [
         "background task:",
         "new task:",
         "task:",
@@ -189,6 +213,7 @@ pub fn from_request(text: &str) -> Option<String> {
         "in the background,",
         "in the background ",
         "as a background task,",
+        "remind me ",
     ];
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -198,7 +223,13 @@ pub fn from_request(text: &str) -> Option<String> {
         .map_or(0, |p| p.len());
     let rest = &lower[start..];
     let opening = OPENINGS.iter().find(|o| rest.starts_with(**o))?;
-    let task = trimmed[start + opening.len()..].trim();
+    // A reminder keeps its opening, so it is known for one.
+    let from = if *opening == "remind me " {
+        start
+    } else {
+        start + opening.len()
+    };
+    let task = trimmed[from..].trim();
     (!task.is_empty()).then(|| task.to_string())
 }
 
@@ -233,6 +264,10 @@ mod tests {
         assert_eq!(
             from_request("Can you add a task to plan my week").as_deref(),
             Some("plan my week")
+        );
+        assert_eq!(
+            from_request("Remind me to stretch at 5pm").as_deref(),
+            Some("Remind me to stretch at 5pm")
         );
         for ordinary in [
             "What is playing in the background?",
