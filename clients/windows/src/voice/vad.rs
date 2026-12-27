@@ -11,7 +11,7 @@ const START_FRAMES: usize = 3;
 /// Sound kept from before the start, so first consonants are not lost.
 const PRE_FRAMES: usize = 10;
 /// Silence that ends an utterance: longer than a pause inside a sentence.
-const END_FRAMES: usize = 27;
+const END_FRAMES: usize = 22;
 /// A steady sound this long, well under the voice, also ends it.
 const STEADY_FRAMES: usize = 50;
 

@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 type Slot = OnceLock<Mutex<Option<Child>>>;
 static CHILD: Slot = OnceLock::new();
@@ -173,51 +174,8 @@ impl GeminiProvider {
         slot: &'static Slot,
         emit: &mut dyn FnMut(Event),
     ) -> Result<(), String> {
-        let exe = std::env::current_exe().ok();
-        let bundled = exe
-            .as_ref()
-            .and_then(|p| {
-                p.parent()
-                    .map(|p| p.join("..").join("brain").join("python").join("python.exe"))
-            })
-            .filter(|p| p.exists());
-        let dev_root = exe.as_ref().and_then(|exe| {
-            exe.ancestors()
-                .find(|root| root.join("src/freefall/primus_chat.py").exists())
-                .map(PathBuf::from)
-        });
-        let dev_python = dev_root
-            .as_ref()
-            .map(|root| root.join(".venv").join("Scripts").join("python.exe"))
-            .filter(|p| p.exists());
-
-        let (python, isolated, workdir) = if let Some(python) = bundled {
-            (python, true, None)
-        } else if let (Some(python), Some(root)) = (dev_python, dev_root) {
-            (python, false, Some(root))
-        } else {
-            ("python".into(), true, None)
-        };
-        let mut command = Command::new(python);
-        if isolated {
-            command.args(["-I", "-B"]);
-        } else {
-            command.arg("-B");
-        }
-        command.args(["-m", "freefall.primus_chat"]);
-        // CREATE_NO_WINDOW: no console flashes up for each reply.
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-        if let Some(root) = workdir {
-            command.current_dir(root);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| {
-                "Could not start the Gemini provider. Check the bundled runtime or Python setup.".to_string()
-            })?;
+        let started = Instant::now();
+        let (mut child, warm) = take_helper()?;
         let turns: Vec<_> = messages
             .iter()
             .map(|m| serde_json::json!({"role":m.role,"content":m.content}))
@@ -241,6 +199,8 @@ impl GeminiProvider {
         if let Ok(mut current) = slot.lock() {
             *current = Some(child);
         }
+        let size = input.len() / 1024;
+        let mut first = None;
         let mut got_event = false;
         let mut took_audio = false;
         for line in BufReader::new(output).lines() {
@@ -250,7 +210,10 @@ impl GeminiProvider {
             got_event = true;
             match value["type"].as_str() {
                 Some("audio") if audio.is_some() => took_audio = true,
-                Some("delta") => emit(Event::Delta(value["text"].as_str().unwrap_or_default().to_owned())),
+                Some("delta") => {
+                    first.get_or_insert_with(|| started.elapsed().as_millis());
+                    emit(Event::Delta(value["text"].as_str().unwrap_or_default().to_owned()))
+                }
                 Some("complete") => emit(Event::Complete),
                 Some("error") => emit(Event::Error(
                     value["message"].as_str().unwrap_or("Gemini request failed.").to_owned(),
@@ -258,6 +221,14 @@ impl GeminiProvider {
                 _ => return Err("Provider returned an unknown response event.".into()),
             }
         }
+        // Timings only, never what was said.
+        crate::shell::log(&format!(
+            "gemini {}: {size} KB sent, first text {} ms, done {} ms, helper {}",
+            if audio.is_some() { "transcribe" } else { "reply" },
+            first.map_or_else(|| "-".to_string(), |ms| ms.to_string()),
+            started.elapsed().as_millis(),
+            if warm { "ready" } else { "cold" },
+        ));
         let mut status = None;
         if let Ok(mut current) = slot.lock() {
             if let Some(mut process) = current.take() {
@@ -280,6 +251,82 @@ impl GeminiProvider {
         }
         Ok(())
     }
+}
+
+/// A helper started ahead of time, so a request does not wait for Python to
+/// start and load. Each serves one request. One left over ends by itself when
+/// Primus exits and its input closes.
+static SPARE: Mutex<Option<Child>> = Mutex::new(None);
+
+/// Starts the spare helper, if there is none.
+pub fn warm() {
+    let _ = std::thread::Builder::new().name("primus-gemini-warm".into()).spawn(|| {
+        if let Ok(mut spare) = SPARE.lock()
+            && spare.is_none()
+        {
+            *spare = spawn_helper().ok();
+        }
+    });
+}
+
+/// The spare if it is still alive, else a new process. True for the spare.
+fn take_helper() -> Result<(Child, bool), String> {
+    let spare = SPARE.try_lock().ok().and_then(|mut s| s.take());
+    let found = match spare {
+        Some(mut child) => match child.try_wait() {
+            Ok(None) => (child, true),
+            _ => (spawn_helper()?, false),
+        },
+        None => (spawn_helper()?, false),
+    };
+    warm();
+    Ok(found)
+}
+
+fn spawn_helper() -> Result<Child, String> {
+    let exe = std::env::current_exe().ok();
+    let bundled = exe
+        .as_ref()
+        .and_then(|p| {
+            p.parent()
+                .map(|p| p.join("..").join("brain").join("python").join("python.exe"))
+        })
+        .filter(|p| p.exists());
+    let dev_root = exe.as_ref().and_then(|exe| {
+        exe.ancestors()
+            .find(|root| root.join("src/freefall/primus_chat.py").exists())
+            .map(PathBuf::from)
+    });
+    let dev_python = dev_root
+        .as_ref()
+        .map(|root| root.join(".venv").join("Scripts").join("python.exe"))
+        .filter(|p| p.exists());
+
+    let (python, isolated, workdir) = if let Some(python) = bundled {
+        (python, true, None)
+    } else if let (Some(python), Some(root)) = (dev_python, dev_root) {
+        (python, false, Some(root))
+    } else {
+        ("python".into(), true, None)
+    };
+    let mut command = Command::new(python);
+    if isolated {
+        command.args(["-I", "-B"]);
+    } else {
+        command.arg("-B");
+    }
+    command.args(["-m", "freefall.primus_chat"]);
+    // CREATE_NO_WINDOW: no console flashes up for each reply.
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    if let Some(root) = workdir {
+        command.current_dir(root);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start the Gemini provider. Check the bundled runtime or Python setup.".to_string())
 }
 
 fn base64(bytes: &[u8]) -> String {
