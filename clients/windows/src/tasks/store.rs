@@ -1,6 +1,6 @@
 //! The local record of tasks, in SQLite like the conversations.
 use super::{
-    model::{State, Step, Task},
+    model::{Memory, State, Step, Task},
     schedule::Schedule,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -18,7 +18,7 @@ pub const MISSED: &str = "Primus was closed when this was due. Start it when you
 const SHOWN: i64 = 100;
 
 const COLUMNS: &str =
-    "id,description,created_at,updated_at,state,progress,note,steps,result,error,waiting,run_at,daily";
+    "id,description,created_at,updated_at,state,progress,note,steps,result,error,waiting,run_at,daily,memory";
 
 pub struct Store {
     db: Connection,
@@ -51,6 +51,11 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         waiting: row.get(10)?,
         run_at: row.get(11)?,
         daily: row.get(12)?,
+        memory: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .map(|m| Memory::from_json(&m))
+            .unwrap_or_default(),
     };
     match steps {
         Some(steps) => found.steps = steps,
@@ -90,7 +95,11 @@ impl Store {
             CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(state,id);",
         )?;
         // Added after the first release of the table.
-        for (column, kind) in [("run_at", "INTEGER"), ("daily", "INTEGER NOT NULL DEFAULT 0")] {
+        for (column, kind) in [
+            ("run_at", "INTEGER"),
+            ("daily", "INTEGER NOT NULL DEFAULT 0"),
+            ("memory", "TEXT"),
+        ] {
             let there: bool = db.query_row(
                 "SELECT COUNT(*)>0 FROM pragma_table_info('tasks') WHERE name=?1",
                 [column],
@@ -157,7 +166,7 @@ impl Store {
     pub fn save(&self, task: &Task) -> rusqlite::Result<()> {
         let steps: Vec<_> = task.steps.iter().map(Step::to_json).collect();
         self.db.execute(
-            "UPDATE tasks SET updated_at=?2,state=?3,progress=?4,note=?5,steps=?6,result=?7,error=?8,waiting=?9 WHERE id=?1",
+            "UPDATE tasks SET updated_at=?2,state=?3,progress=?4,note=?5,steps=?6,result=?7,error=?8,waiting=?9,description=?10,memory=?11 WHERE id=?1",
             params![
                 task.id,
                 now(),
@@ -168,6 +177,8 @@ impl Store {
                 task.result,
                 task.error,
                 task.waiting,
+                task.description,
+                task.memory.to_json().to_string(),
             ],
         )?;
         Ok(())

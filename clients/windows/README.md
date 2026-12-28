@@ -455,6 +455,34 @@ Code: `src/tasks/` (model, store, planner, schedule, manager), `src/task_host.rs
 and the task section of `src/shell.rs`. A new kind of step is an `Action` with
 its approval rule and a `Tools` method.
 
+### Autonomous agent
+
+A task is an objective. Gemini plans it with the tools in
+`src/tasks/tools.rs` (only those available right now are offered), Primus
+carries the steps out, shows each result to the next, replans a failed step
+(twice at most), and after anything that changed something or failed, asks
+Gemini whether the objective was met. An unmet objective is reported as failed.
+An unclear one gets a question to answer in the Tasks panel. Start one there,
+or with "agent: ...", "goal: ..." or "task: ...".
+
+| Tool | Approval |
+| --- | --- |
+| think, search, save, list, grep, read | none (read tools see allowed folders only) |
+| edit | each time, showing the exact text removed and added; the old file is kept in `%LOCALAPPDATA%\Primus\agent-backups` |
+| test | each time, showing the command |
+| screen | each time, or a running timed screen approval when your own words mention the screen |
+| open, control | each time |
+| files | the file assistant's own confirmations |
+
+Tests are only `cargo test`, `npm test`, `go test ./...`, `python -m pytest -q`
+or `dotnet test`, chosen from the project's files. They run the project's own
+code with your account's rights and are not sandboxed, so only allow them for
+code you trust. Build and script files are never edited. Steps added after
+planning cannot open or control apps, look at the screen, or search the web once
+files have been read. A task stops after 30 Gemini requests or 24 steps.
+Pause takes effect after the current step. A failed or cancelled task can be
+resumed with its finished steps kept; approvals are asked again.
+
 ## Talking from the floating button
 
 The orb has a microphone button at its lower right: it opens the floating window

@@ -113,6 +113,12 @@ const TASKS: usize = 14;
 /// A background task wants the computer, or no longer does.
 const WM_TASK_CONTROL: u32 = WM_APP + 13;
 const WM_TASK_CONTROL_STOP: u32 = WM_APP + 14;
+/// A background task asks whether it may look at the screen.
+const WM_TASK_SCREEN: u32 = WM_APP + 16;
+/// Its question: whether it is about to capture, and where to answer
+/// `(unlocked and not paused, a timed screen approval is running)`.
+static SCREEN_CHECK: std::sync::Mutex<Option<ScreenCheck>> = std::sync::Mutex::new(None);
+type ScreenCheck = (bool, Sender<(bool, bool)>);
 /// Watches a task's computer control until it ends.
 const TASK_TIMER: usize = 5;
 /// Held by whichever file request is running.
@@ -798,6 +804,55 @@ fn post_tasks(app: &mut App) {
     }
 }
 
+/// The window thread owns the permissions, so a task's thread asks it.
+fn screen_state(capturing: bool) -> (bool, bool) {
+    let window = MAIN_WINDOW.load(Ordering::SeqCst);
+    let (reply, answer) = mpsc::channel();
+    if let Ok(mut check) = SCREEN_CHECK.lock() {
+        *check = Some((capturing, reply));
+    }
+    // SAFETY: posting to a closed window only fails.
+    let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_TASK_SCREEN, WPARAM(0), LPARAM(0)) };
+    answer.recv_timeout(Duration::from_secs(5)).unwrap_or((false, false))
+}
+
+fn answer_screen_check(hwnd: HWND) {
+    let Some((capturing, reply)) = SCREEN_CHECK.lock().ok().and_then(|mut c| c.take()) else {
+        return;
+    };
+    let mut state = (false, false);
+    with_app(|app| {
+        state = (
+            !app.locked && !app.paused,
+            app.screen_permission
+                .remaining(Instant::now(), SystemTime::now())
+                .is_some(),
+        );
+    });
+    if capturing && state.0 {
+        floating::notify(hwnd, "Primus is looking at your screen", "For a background task.");
+    }
+    let _ = reply.send(state);
+}
+
+pub(crate) fn screen_granted_for_task() -> bool {
+    let (ready, granted) = screen_state(false);
+    ready && granted
+}
+
+/// One capture for an allowed task step. The picture is not saved.
+pub(crate) fn capture_for_task() -> Result<ImageInput, String> {
+    if !screen_state(true).0 {
+        return Err("The screen is locked or Primus is paused, so nothing was captured.".into());
+    }
+    grab_primary_display()
+}
+
+/// Where the old copy of a file a task changed is kept.
+pub(crate) fn backups_dir() -> Option<std::path::PathBuf> {
+    local_dir().map(|d| d.join("agent-backups"))
+}
+
 /// For a task's worker thread: does `instruction` with computer control and
 /// waits for it to end.
 pub(crate) fn control_for_task(instruction: &str, stop: &Arc<std::sync::atomic::AtomicBool>) -> Result<String, String> {
@@ -938,6 +993,9 @@ fn task_request(request: &serde_json::Value) {
             }
             "allow" => manager.allow(id),
             "retry" => manager.retry(id).map(|_| ()),
+            "resume" => manager.resume(id).map(|_| ()),
+            "pause" => manager.pause(id),
+            "answer" => manager.answer(id, request["text"].as_str().unwrap_or_default()),
             "remove" => manager.remove(id),
             _ => Ok(()),
         };
@@ -1140,6 +1198,32 @@ fn generate_request(
     }
 }
 
+/// One picture of the primary display.
+fn grab_primary_display() -> Result<ImageInput, String> {
+    crate::win::init()?;
+    let mut capture = crate::win::capture::WinCapture::new(None)?;
+    let bounds = capture
+        .display_bounds(1)
+        .ok_or("capture: primary display unavailable")?;
+    let frame = capture.grab(
+        1,
+        &CapturePlan {
+            region: bounds,
+            keep: None,
+            windows: None,
+        },
+    )?;
+    if frame.jpeg.is_empty() {
+        return Err("capture: no image data".into());
+    }
+    Ok(ImageInput {
+        mime_type: "image/jpeg",
+        jpeg: frame.jpeg,
+        width: frame.width,
+        height: frame.height,
+    })
+}
+
 fn capture_screen(
     tx: Sender<Reply>,
     epoch: Arc<AtomicU64>,
@@ -1166,30 +1250,7 @@ fn capture_screen(
             if !capture_token_current(&epoch, token) {
                 return;
             }
-            let result = (|| {
-                crate::win::init()?;
-                let mut capture = crate::win::capture::WinCapture::new(None)?;
-                let bounds = capture
-                    .display_bounds(1)
-                    .ok_or("capture: primary display unavailable")?;
-                let frame = capture.grab(
-                    1,
-                    &CapturePlan {
-                        region: bounds,
-                        keep: None,
-                        windows: None,
-                    },
-                )?;
-                if frame.jpeg.is_empty() {
-                    return Err("capture: no image data".into());
-                }
-                Ok(ImageInput {
-                    mime_type: "image/jpeg",
-                    jpeg: frame.jpeg,
-                    width: frame.width,
-                    height: frame.height,
-                })
-            })();
+            let result = grab_primary_display();
             if capture_token_current(&epoch, token) {
                 let _ = worker_tx.send(Reply::Captured {
                     generation,
@@ -3841,6 +3902,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_ROUTE => continue_route(h),
         WM_VOICE => voice_submit(h),
         WM_TASKS => tasks_changed(h),
+        WM_TASK_SCREEN => answer_screen_check(h),
         WM_TASK_CONTROL => start_task_control(h),
         WM_TASK_CONTROL_STOP => {
             with_app(|app| {

@@ -151,6 +151,18 @@ impl GeminiProvider {
         self.stream_request(model, api_key, messages, &[], None, true, &CHILD, emit)
     }
 
+    /// A background task's question about one screen capture.
+    pub fn stream_task_image(
+        &self,
+        model: &str,
+        api_key: &str,
+        messages: &[ChatMessage],
+        image: ImageInput,
+        emit: &mut dyn FnMut(Event),
+    ) -> Result<(), String> {
+        self.stream_request(model, api_key, messages, &[image], None, false, &TASK_CHILD, emit)
+    }
+
     /// A background task's request, on its own slot.
     pub fn stream_task(
         &self,

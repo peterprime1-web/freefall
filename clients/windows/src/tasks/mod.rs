@@ -4,20 +4,22 @@
 //! - [`model`]: a task, its steps and the states it may move between.
 //! - [`store`]: the local SQLite record, and recovery after a restart.
 //! - [`planner`]: turns an instruction into typed steps with the model.
-//! - [`manager`]: the queue, one task at a time, cancellation and approval.
+//! - [`manager`]: the queue and the agent's plan, act, check, replan cycle.
+//! - [`tools`]: the registry of what a step may use.
+//! - [`project`]: reading, changing and testing code in the allowed folders.
 //!
 //! The model never supplies anything that is executed as written: a plan may
-//! only name the actions in [`model::Action`], and there is none that runs a
-//! command. File changes go through the file assistant and app control through
-//! computer control, each with its own confirmations. New tools are added as an
-//! `Action` (saying whether it needs approval) and a method of
-//! [`manager::Tools`].
+//! only name the tools in [`tools::TOOLS`], and there is none that runs a
+//! command of its choosing. New tools are added there, as an
+//! [`model::Action`] and a case in the manager.
 
 pub mod manager;
 pub mod model;
 pub mod planner;
+pub mod project;
 pub mod schedule;
 pub mod store;
+pub mod tools;
 
 pub use manager::{Manager, Tools};
 pub use model::{Action, State, Step, Task, from_request};

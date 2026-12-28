@@ -67,10 +67,22 @@ pub enum Action {
     More,
     /// Say the detail to the user.
     Remind,
+    /// Look at the screen once and answer about it.
+    Screen,
+    /// List the files of a project.
+    List,
+    /// Find text in a project.
+    Grep,
+    /// Read one file.
+    Read,
+    /// Change one place in one file, after the user has seen it.
+    Edit,
+    /// Run a project's tests, after the user allowed the command.
+    Test,
 }
 
 impl Action {
-    const ALL: [(Action, &'static str); 8] = [
+    const ALL: [(Action, &'static str); 14] = [
         (Action::Think, "think"),
         (Action::Search, "search"),
         (Action::Open, "open"),
@@ -79,6 +91,12 @@ impl Action {
         (Action::Control, "control"),
         (Action::More, "more"),
         (Action::Remind, "remind"),
+        (Action::Screen, "screen"),
+        (Action::List, "list"),
+        (Action::Grep, "grep"),
+        (Action::Read, "read"),
+        (Action::Edit, "edit"),
+        (Action::Test, "test"),
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,20 +107,28 @@ impl Action {
         Self::ALL.iter().find(|a| a.1 == name).map(|a| a.0)
     }
 
-    /// Whether the step's output is text a later step can use.
+    /// Whether the step's output is an answer in words.
     pub fn writes(self) -> bool {
-        matches!(self, Action::Think | Action::Search | Action::Files)
+        matches!(self, Action::Think | Action::Search | Action::Files | Action::Screen)
     }
 
-    /// What the user is asked to allow before this runs, if anything.
-    /// Whatever touches the desktop they are working on asks first.
-    pub fn approval(self, detail: &str) -> Option<String> {
-        match self {
-            Action::Open => Some(format!("Allow Primus to open {detail}?")),
-            Action::Control => Some(format!("Allow Primus to use your mouse and keyboard for: {detail}?")),
-            // The file assistant asks before it changes anything.
-            Action::Think | Action::Search | Action::Save | Action::Files | Action::More | Action::Remind => None,
-        }
+    /// Whether later steps are shown the output.
+    pub fn informs(self) -> bool {
+        self.writes() || matches!(self, Action::List | Action::Grep | Action::Read | Action::Test)
+    }
+
+    /// Whether the output holds what is on this computer, which a web search
+    /// must never be given.
+    pub fn private(self) -> bool {
+        self.informs() && !matches!(self, Action::Think | Action::Search)
+    }
+
+    /// Changes something, so it is verified afterwards and never retried alone.
+    pub fn acts(self) -> bool {
+        matches!(
+            self,
+            Action::Open | Action::Files | Action::Control | Action::Edit | Action::Test
+        )
     }
 }
 
@@ -113,6 +139,8 @@ pub struct Step {
     pub detail: String,
     /// Set once the step has been done.
     pub output: Option<String>,
+    /// The exact change or command worked out before asking for approval.
+    pub prepared: Option<String>,
 }
 
 impl Step {
@@ -121,11 +149,12 @@ impl Step {
             action,
             detail: detail.into(),
             output: None,
+            prepared: None,
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"action":self.action.name(),"detail":self.detail,"output":self.output})
+        json!({"action":self.action.name(),"detail":self.detail,"output":self.output,"prepared":self.prepared})
     }
 
     pub fn from_json(value: &Value) -> Option<Self> {
@@ -133,6 +162,7 @@ impl Step {
             action: Action::parse(value["action"].as_str()?)?,
             detail: value["detail"].as_str()?.into(),
             output: value["output"].as_str().map(String::from),
+            prepared: value["prepared"].as_str().map(String::from),
         })
     }
 }
@@ -156,6 +186,57 @@ pub struct Task {
     /// Not to start before this time.
     pub run_at: Option<i64>,
     pub daily: bool,
+    pub memory: Memory,
+}
+
+/// What the agent keeps about a task besides its plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// What happened, oldest first.
+    pub log: Vec<String>,
+    /// What must be true for the task to count as done.
+    pub done_when: String,
+    /// A question the user has to answer before planning goes on.
+    pub question: Option<String>,
+    pub questions: u8,
+    pub replans: u8,
+    pub reviews: u8,
+    /// Model requests made so far.
+    pub calls: u16,
+}
+
+const MAX_LOG: usize = 100;
+
+impl Memory {
+    pub fn note(&mut self, what: impl Into<String>) {
+        let what: String = what.into().chars().take(300).collect();
+        self.log.push(what);
+        let extra = self.log.len().saturating_sub(MAX_LOG);
+        self.log.drain(..extra);
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"log":self.log,"doneWhen":self.done_when,"question":self.question,"questions":self.questions,
+            "replans":self.replans,"reviews":self.reviews,"calls":self.calls})
+    }
+
+    pub fn from_json(value: &Value) -> Self {
+        let number = |key: &str| value[key].as_u64().unwrap_or_default();
+        Self {
+            log: value["log"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(String::from))
+                .collect(),
+            done_when: value["doneWhen"].as_str().unwrap_or_default().into(),
+            question: value["question"].as_str().map(String::from),
+            questions: number("questions") as u8,
+            replans: number("replans") as u8,
+            reviews: number("reviews") as u8,
+            calls: number("calls") as u16,
+        }
+    }
 }
 
 impl Task {
@@ -194,6 +275,8 @@ impl Task {
             "waiting":self.waiting,
             "runAt":self.run_at,
             "daily":self.daily,
+            "log":self.memory.log,
+            "question":self.memory.question,
         })
     }
 }
@@ -202,7 +285,10 @@ impl Task {
 /// "task: ..." or "in the background, ...". Only these openings count, so an
 /// ordinary message is never turned into one.
 pub fn from_request(text: &str) -> Option<String> {
-    const OPENINGS: [&str; 11] = [
+    const OPENINGS: [&str; 14] = [
+        "agent:",
+        "goal:",
+        "objective:",
         "background task:",
         "new task:",
         "task:",

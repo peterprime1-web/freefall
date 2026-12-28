@@ -1,4 +1,5 @@
 use super::*;
+use crate::files::access::{Access, tests::Temp};
 use crate::tasks::store::{HELD, INTERRUPTED};
 use std::path::PathBuf;
 
@@ -12,9 +13,28 @@ struct Fake {
     opened: Mutex<Vec<String>>,
     saved: Mutex<Vec<(String, String)>>,
     during: Mutex<Option<(Arc<Manager>, Hook)>>,
+    access: Access,
+    backups: Option<PathBuf>,
+    granted: AtomicBool,
 }
 
 impl Tools for Fake {
+    fn access(&self) -> Access {
+        self.access.clone()
+    }
+    fn backups(&self) -> Option<PathBuf> {
+        self.backups.clone()
+    }
+    fn has_screen(&self) -> bool {
+        true
+    }
+    fn screen_granted(&self) -> bool {
+        self.granted.load(Ordering::SeqCst)
+    }
+    fn screen(&self, question: &str, _: &Arc<AtomicBool>) -> Result<String, String> {
+        lock(&self.opened).push(format!("screen: {question}"));
+        Ok("An error dialog.".into())
+    }
     fn ask(&self, prompt: &str, search: bool, _: &Arc<AtomicBool>) -> Result<String, String> {
         lock(&self.asked).push((prompt.into(), search));
         if let Some((manager, hook)) = lock(&self.during).take() {
@@ -131,7 +151,7 @@ fn several_tasks_wait_and_run_oldest_first() {
 fn failures_are_recorded_and_can_be_retried() {
     let manager = manager();
     let task = manager.create("do it").unwrap();
-    manager.run_next(&fake(&[Err("Gemini took too long.")]));
+    manager.run_next(&fake(&[Err("Gemini took too long."), Err("Gemini took too long.")]));
     let failed = manager.get(task.id).unwrap();
     assert_eq!(failed.state, State::Failed);
     assert_eq!(failed.error.as_deref(), Some("Gemini took too long."));
@@ -311,9 +331,13 @@ fn a_follow_up_step_adds_to_the_plan() {
 fn files_run_and_app_control_waits_for_approval() {
     let manager = manager();
     let task = manager.create("note my files").unwrap();
-    let tools = fake(&[Ok(
-        r#"{"steps":[{"action":"files","detail":"list pdfs"},{"action":"control","detail":"In Notepad type the list"}]}"#,
-    )]);
+    let folder = crate::files::access::tests::Temp::new();
+    let tools = Fake {
+        access: folder.access(),
+        ..fake(&[Ok(
+            r#"{"steps":[{"action":"files","detail":"list pdfs"},{"action":"control","detail":"In Notepad type the list"}]}"#,
+        )])
+    };
     manager.run_next(&tools);
     assert_eq!(*lock(&tools.opened), ["files: list pdfs"]);
     assert!(manager.get(task.id).unwrap().waiting.unwrap().contains("Notepad"));
@@ -390,4 +414,265 @@ fn a_table_from_the_first_release_gains_the_new_columns() {
     let manager = database.open();
     assert_eq!(manager.list().unwrap()[0].result.as_deref(), Some("kept"));
     manager.create("new").unwrap();
+}
+
+/// A small project with a bug and a test that shows it.
+#[cfg(unix)]
+fn project() -> (Temp, Fake) {
+    let temp = Temp::new();
+    temp.file("code/Sazolu/add.py", "def add(a, b):\n    return a - b\n");
+    temp.file(
+        "code/Sazolu/tests/test_add.py",
+        "import sys\nsys.path.insert(0, '.')\nfrom add import add\ndef test_add():\n    assert add(2, 2) == 4\n",
+    );
+    let tools = Fake {
+        access: temp.access(),
+        backups: Some(temp.0.join("backups")),
+        ..Default::default()
+    };
+    (temp, tools)
+}
+
+fn replies(tools: &Fake, list: &[&str]) {
+    lock(&tools.replies).extend(list.iter().map(|r| Ok(r.to_string())));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bug_is_found_fixed_after_approval_and_tested() {
+    let (temp, tools) = project();
+    let manager = manager();
+    let task = manager
+        .create("Inspect my Sazolu project, find the bug, fix it and run the tests")
+        .unwrap();
+    replies(
+        &tools,
+        &[
+            r#"{"done_when":"tests pass","steps":[{"action":"list","detail":"Sazolu"},{"action":"more","detail":"what to read"}]}"#,
+            r#"{"steps":[{"action":"read","detail":"Sazolu/add.py"},{"action":"edit","detail":"Sazolu/add.py :: add, do not subtract"},{"action":"test","detail":"Sazolu"}]}"#,
+            r#"{"old":"return a - b","new":"return a + b"}"#,
+        ],
+    );
+    let file = temp.0.join("code/Sazolu/add.py");
+    assert!(manager.run_next(&tools));
+    let held = manager.get(task.id).unwrap();
+    let asked = held.waiting.clone().unwrap();
+    assert!(
+        asked.contains("return a - b") && asked.contains("return a + b"),
+        "{asked}"
+    );
+    // Nothing is written before the user says so.
+    assert!(std::fs::read_to_string(&file).unwrap().contains("a - b"));
+    manager.allow(task.id).unwrap();
+    manager.run_next(&tools);
+    assert!(std::fs::read_to_string(&file).unwrap().contains("a + b"));
+    // The edit's approval does not cover running code.
+    let asked = manager.get(task.id).unwrap().waiting.unwrap();
+    assert!(asked.contains("pytest"), "{asked}");
+    replies(&tools, &[r#"{"met":true,"report":"Fixed the subtraction."}"#]);
+    manager.allow(task.id).unwrap();
+    manager.run_next(&tools);
+    let done = manager.get(task.id).unwrap();
+    assert_eq!(done.state, State::Completed, "{:?}", done.error);
+    assert!(done.result.unwrap().starts_with("Fixed the subtraction."));
+    assert!(
+        done.steps
+            .last()
+            .unwrap()
+            .output
+            .as_ref()
+            .unwrap()
+            .starts_with("Tests ")
+    );
+    assert!(done.memory.log.iter().any(|l| l.contains("approval")));
+    // Later requests are given what earlier steps found.
+    assert!(lock(&tools.asked)[2].0.contains("return a - b"));
+}
+
+#[test]
+fn a_failed_step_is_planned_another_way_and_the_outcome_checked() {
+    let temp = Temp::new();
+    temp.file("code/notes.txt", "hello");
+    let tools = Fake {
+        access: temp.access(),
+        ..Default::default()
+    };
+    let manager = manager();
+    let task = manager.create("read my note").unwrap();
+    replies(
+        &tools,
+        &[
+            r#"{"steps":[{"action":"read","detail":"code/missing.txt"}]}"#,
+            r#"{"steps":[{"action":"read","detail":"code/notes.txt"}]}"#,
+            r#"{"met":true,"report":"Read it."}"#,
+        ],
+    );
+    manager.run_next(&tools);
+    let done = manager.get(task.id).unwrap();
+    assert_eq!(done.state, State::Completed, "{:?}", done.error);
+    assert_eq!(done.memory.replans, 1);
+}
+
+#[test]
+fn an_unmet_objective_is_not_reported_as_done() {
+    let temp = Temp::new();
+    temp.file("code/a.txt", "x");
+    let tools = Fake {
+        access: temp.access(),
+        ..Default::default()
+    };
+    let manager = manager();
+    let task = manager.create("tidy my files").unwrap();
+    replies(
+        &tools,
+        &[
+            r#"{"steps":[{"action":"files","detail":"tidy"}]}"#,
+            r#"{"met":false,"report":"Nothing was moved."}"#,
+        ],
+    );
+    manager.run_next(&tools);
+    let failed = manager.get(task.id).unwrap();
+    assert_eq!(failed.state, State::Failed);
+    assert!(failed.error.unwrap().contains("Nothing was moved."));
+}
+
+#[test]
+fn an_endless_plan_is_stopped() {
+    let tools = Fake::default();
+    let manager = manager();
+    let task = manager.create("go on").unwrap();
+    let more = r#"{"steps":[{"action":"more","detail":"again"}]}"#;
+    replies(&tools, &[more; 60]);
+    manager.run_next(&tools);
+    assert_eq!(manager.get(task.id).unwrap().state, State::Failed);
+    assert!(lock(&tools.asked).len() <= usize::from(MAX_CALLS));
+}
+
+#[test]
+fn an_unclear_objective_asks_and_uses_the_answer() {
+    let tools = Fake::default();
+    let manager = manager();
+    let task = manager.create("sort it out").unwrap();
+    replies(&tools, &[r#"{"question":"Sort what out?"}"#]);
+    manager.run_next(&tools);
+    assert_eq!(
+        manager.get(task.id).unwrap().memory.question.as_deref(),
+        Some("Sort what out?")
+    );
+    assert!(manager.allow(task.id).is_err());
+    assert!(!manager.run_next(&tools));
+    manager.answer(task.id, "my week's plan").unwrap();
+    replies(&tools, &[ONE_STEP, "planned"]);
+    manager.run_next(&tools);
+    assert_eq!(manager.get(task.id).unwrap().state, State::Completed);
+    assert!(lock(&tools.asked)[1].0.contains("my week's plan"));
+}
+
+#[test]
+fn a_running_task_pauses_between_steps_and_resumes() {
+    let tools = Fake::default();
+    let manager = manager();
+    let task = manager.create("two parts").unwrap();
+    replies(
+        &tools,
+        &[
+            r#"{"steps":[{"action":"think","detail":"one"},{"action":"think","detail":"two"}]}"#,
+            "first",
+            "second",
+        ],
+    );
+    let id = task.id;
+    *lock(&tools.during) = Some((manager.clone(), Box::new(move |m: &Manager| m.pause(id).unwrap())));
+    manager.run_next(&tools);
+    let held = manager.get(id).unwrap();
+    assert_eq!(held.waiting.as_deref(), Some(PAUSED));
+    assert!(!manager.run_next(&tools));
+    manager.allow(id).unwrap();
+    manager.run_next(&tools);
+    assert_eq!(manager.get(id).unwrap().result.as_deref(), Some("second"));
+}
+
+#[test]
+fn resuming_a_failed_task_keeps_finished_steps_and_asks_again() {
+    let tools = Fake::default();
+    let manager = manager();
+    let task = manager.create("think then open").unwrap();
+    replies(
+        &tools,
+        &[
+            r#"{"steps":[{"action":"think","detail":"one"},{"action":"open","detail":"Paint"}]}"#,
+            "kept",
+        ],
+    );
+    manager.run_next(&tools);
+    manager.cancel(task.id).unwrap();
+    let again = manager.resume(task.id).unwrap();
+    manager.run_next(&tools);
+    let held = manager.get(again.id).unwrap();
+    assert_eq!(held.steps[0].output.as_deref(), Some("kept"));
+    assert!(held.waiting.unwrap().contains("Paint"));
+    assert!(lock(&tools.opened).is_empty());
+}
+
+#[test]
+fn the_screen_needs_approval_or_a_live_grant_the_objective_asks_for() {
+    let plan = r#"{"steps":[{"action":"screen","detail":"what is wrong"}]}"#;
+    for (objective, granted, runs) in [
+        ("explain the error on my screen", false, false),
+        ("explain the error on my screen", true, true),
+        ("tidy up", true, false),
+    ] {
+        let tools = Fake::default();
+        tools.granted.store(granted, Ordering::SeqCst);
+        let manager = manager();
+        let task = manager.create(objective).unwrap();
+        replies(&tools, &[plan]);
+        manager.run_next(&tools);
+        assert_eq!(!lock(&tools.opened).is_empty(), runs, "{objective} {granted}");
+        let held = manager.get(task.id).unwrap().waiting;
+        assert_eq!(held.is_none(), runs);
+    }
+    // A grant taken back while planning no longer covers it.
+    let tools = Fake::default();
+    tools.granted.store(true, Ordering::SeqCst);
+    let manager = manager();
+    let task = manager.create("read my screen").unwrap();
+    replies(&tools, &[plan]);
+    tools.granted.store(false, Ordering::SeqCst);
+    manager.run_next(&tools);
+    assert!(manager.get(task.id).unwrap().waiting.is_some());
+}
+
+#[test]
+fn the_list_stays_consistent_while_tasks_come_and_go_during_a_run() {
+    let database = Database::new("busy");
+    let manager = Arc::new(database.open());
+    let tools = Fake::default();
+    replies(&tools, &[ONE_STEP, "done"].repeat(40));
+    manager.start(tools).unwrap();
+    let threads: Vec<_> = (0..4)
+        .map(|n| {
+            let manager = manager.clone();
+            std::thread::spawn(move || {
+                for i in 0..10 {
+                    let task = manager.create(&format!("job {n} {i}")).unwrap();
+                    if i % 2 == 0 {
+                        // It may already have finished.
+                        let _ = manager.cancel(task.id);
+                    }
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    for _ in 0..500 {
+        if manager.list().unwrap().iter().all(|t| t.state.is_final()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tasks = manager.list().unwrap();
+    assert_eq!(tasks.len(), 40);
+    assert!(tasks.iter().all(|t| t.state.is_final()));
+    manager.shutdown();
 }
