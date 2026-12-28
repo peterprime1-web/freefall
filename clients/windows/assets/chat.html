@@ -93,6 +93,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
 #task-new{display:flex;gap:8px;align-items:flex-end}
 #task-text{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;min-height:60px}
 #task-new button,.task-actions button{border:1px solid var(--line);background:var(--bg)}
+#task-when{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--dim);flex-wrap:wrap}
+#task-at{width:auto;padding:4px 8px}
 #task-list{flex:1;overflow-y:auto;min-height:0}
 .task{border:1px solid var(--line);border-radius:12px;background:var(--card);margin-bottom:8px}
 .task>button{display:block;width:100%;text-align:left;border-radius:12px;padding:8px 12px}
@@ -104,6 +106,10 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
 .task-detail{padding:0 12px 10px;font-size:13px;overflow-wrap:anywhere}
 .task-detail .fine{text-align:left;margin:4px 0}
 .task-detail .result,.task-detail .full{white-space:pre-wrap;margin:6px 0;max-height:300px;overflow-y:auto}
+.task-detail .ask{white-space:pre-wrap;margin:6px 0;max-height:320px;overflow:auto;border:1px solid var(--accent);border-radius:8px;padding:8px}
+.task-answer{display:flex;gap:8px}
+.task-answer input{flex:1;min-width:0}
+.task-detail summary{cursor:pointer;color:var(--dim);margin:6px 0}
 .task-detail ol{padding-left:20px;margin:6px 0;color:var(--dim)}
 .task-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 @media (max-width:900px){#tasks{position:fixed;inset:0 0 0 auto;z-index:4;max-width:92vw}}
@@ -154,7 +160,11 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     <textarea id="task-text" rows="3" maxlength="2000" placeholder="Describe a task to run in the background" aria-label="New task"></textarea>
     <button id="task-add">Add</button>
   </form>
-  <div class="fine">Tasks can write, research, save new files to Documents\Primus and open apps (which asks first). They cannot delete or send anything.</div>
+  <div id="task-when">
+    <label for="task-at">Run at</label><input type="datetime-local" id="task-at">
+    <label><input type="checkbox" id="task-daily"> Every day</label>
+  </div>
+  <div class="fine">Give an objective and Primus plans it: research, write, read and fix code in your allowed folders, run its tests, work with files, look at the screen, and open or control apps. Changes, tests, screen and app control ask you first. Leave “Run at” empty to start now; scheduled tasks run while Primus is open.</div>
   <div id="task-list" aria-live="polite"></div>
 </section>
 <div id="toast" role="status" hidden></div>
@@ -496,7 +506,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     $("s-control-status").textContent = desktop.controlRemaining ? `Computer tasks approved for ${Math.ceil(desktop.controlRemaining / 60)} more minute(s).` : control ? `Control permission active for this task${desktop.controlTarget ? ` in ${desktop.controlTarget}` : ""}.` : "No computer-control permission is active.";
     $("s-control-revoke").hidden = !control;
   }
-  let tasks = [], openTask = null;
+  let tasks = [], openTask = null, logOpen = false;
+  const answers = {};
   const STATES = {pending: "Pending", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled"};
   const node = (tag, text, cls) => el(tag, cls || "", text);
   function openTasks() {
@@ -507,7 +518,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   // Task text and results are only ever set as text, never parsed as HTML.
   function showTasks() {
     const held = tasks.filter(t => t.waiting).length;
-    const active = tasks.filter(t => t.state === "running" || (t.state === "pending" && !t.waiting)).length;
+    const active = tasks.filter(t => t.state === "running" || (t.state === "pending" && !t.waiting && !(t.runAt > Date.now()))).length;
     $("tasks-label").textContent = held ? `Tasks (${held} waiting for you)` : active ? `Tasks (${active} active)` : "Tasks";
     const list = $("task-list");
     if (!tasks.length) { list.replaceChildren(node("div", "No tasks yet.", "fine")); return; }
@@ -515,7 +526,8 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
       const card = node("div", undefined, "task"), head = node("button");
       head.type = "button";
       head.setAttribute("aria-expanded", String(openTask === t.id));
-      const status = t.waiting ? "Waiting for you" : `${STATES[t.state] || t.state}${t.state === "running" ? `, ${t.progress}%` : ""}`;
+      const when = t.state === "pending" && t.runAt ? new Date(t.runAt).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "";
+      const status = t.waiting ? "Waiting for you" : when ? `Scheduled for ${when}${t.daily ? ", every day" : ""}` : `${STATES[t.state] || t.state}${t.state === "running" ? `, ${t.progress}%` : ""}`;
       head.append(node("span", `#${t.id} ${t.description}`, "title"), node("span", status, "state" + (t.state === "failed" ? " failed" : t.waiting ? " held" : "")));
       if (t.state === "running") {
         const bar = node("progress"); bar.max = 100; bar.value = t.progress;
@@ -531,7 +543,22 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     const d = node("div", undefined, "task-detail");
     d.append(node("div", t.description, "full"), node("div", `Created ${new Date(t.created).toLocaleString()}`, "fine"));
     if (t.note) d.append(node("div", t.note));
-    if (t.waiting) d.append(node("div", t.waiting));
+    if (t.waiting) d.append(node("div", t.waiting, "ask"));
+    if (t.question && t.state === "pending") {
+      const form = node("form", undefined, "task-answer"), input = node("input"), go = node("button", "Answer");
+      input.value = answers[t.id] || "";
+      input.maxLength = 600;
+      input.setAttribute("aria-label", "Your answer");
+      input.oninput = () => { answers[t.id] = input.value; };
+      form.onsubmit = e => {
+        e.preventDefault();
+        if (!input.value.trim()) return;
+        post({type: "task", action: "answer", id: t.id, text: input.value});
+        delete answers[t.id];
+      };
+      form.append(input, go);
+      d.append(form);
+    }
     if (t.steps && t.steps.length) {
       const steps = node("ol");
       for (const s of t.steps) steps.append(node("li", `${s.action}: ${s.detail}${s.output != null ? " (done)" : ""}`));
@@ -539,13 +566,26 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     }
     if (t.error) d.append(node("div", t.error, "result failed"));
     if (t.result) d.append(node("div", t.result, "result"));
+    if (t.log && t.log.length) {
+      const history = node("details"), items = node("ol");
+      history.open = logOpen;
+      history.ontoggle = () => { logOpen = history.open; };
+      for (const line of t.log) items.append(node("li", line));
+      history.append(node("summary", "History"), items);
+      d.append(history);
+    }
     const actions = node("div", undefined, "task-actions");
     const button = (label, run) => { const b = node("button", label); b.type = "button"; b.onclick = run; actions.append(b); };
     const act = action => () => post({type: "task", action, id: t.id});
-    if (t.waiting) button("Allow", act("allow"));
+    const paused = t.waiting && t.waiting.startsWith("Paused");
+    if (t.waiting && !t.question) button(paused ? "Resume" : "Allow", act("allow"));
+    if (t.state === "running" || (t.state === "pending" && !t.waiting)) button("Pause", act("pause"));
     if (t.state === "running" || t.state === "pending") button("Cancel task", act("cancel"));
     else {
-      if (t.state !== "completed") button("Retry", act("retry"));
+      if (t.state !== "completed") {
+        if (t.steps.some(s => s.output != null)) button("Resume where it stopped", act("resume"));
+        button("Retry", act("retry"));
+      }
       button("Remove", act("remove"));
     }
     if (t.result) button("Copy result", () => navigator.clipboard && navigator.clipboard.writeText(t.result));
@@ -585,7 +625,7 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
     else if (m.type === "voiceDevices") { devices = m; fillDevices(); }
     else if (m.type === "folders") showFolders(m.folders || []);
     else if (m.type === "tasks") { tasks = m.tasks || []; showTasks(); }
-    else if (m.type === "taskCreated") $("task-text").value = "";
+    else if (m.type === "taskCreated") { $("task-text").value = ""; $("task-at").value = ""; $("task-daily").checked = false; }
     else if (m.type === "openTasks") openTasks();
     else if (m.type === "openSettings") { if (!$("settings").open) openSettings(); }
   }
@@ -601,7 +641,11 @@ dialog label{display:block;margin:12px 0 4px;font-size:13px;color:var(--dim)}
   $("tasks").onkeydown = e => { if (e.key === "Escape") $("tasks-close").click(); };
   $("task-new").onsubmit = e => {
     e.preventDefault();
-    if ($("task-text").value.trim()) post({type: "task", action: "create", text: $("task-text").value});
+    if (!$("task-text").value.trim()) return;
+    const request = {type: "task", action: "create", text: $("task-text").value};
+    if ($("task-at").value) request.runAt = new Date($("task-at").value).getTime();
+    if ($("task-daily").checked) request.daily = true;
+    post(request);
   };
   $("task-text").onkeydown = e => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("task-new").requestSubmit(); }

@@ -1,5 +1,8 @@
 //! The local record of tasks, in SQLite like the conversations.
-use super::model::{State, Step, Task};
+use super::{
+    model::{Memory, State, Step, Task},
+    schedule::Schedule,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::{
     path::Path,
@@ -9,11 +12,13 @@ use std::{
 pub const INTERRUPTED: &str =
     "Primus closed while this task was running. It was not resumed; choose Retry if you still want it.";
 pub const HELD: &str = "Primus restarted before this task ran. Start it when you are ready.";
+pub const MISSED: &str = "Primus was closed when this was due. Start it when you are ready.";
 
 /// How many tasks the Task Manager shows.
 const SHOWN: i64 = 100;
 
-const COLUMNS: &str = "id,description,created_at,updated_at,state,progress,note,steps,result,error,waiting";
+const COLUMNS: &str =
+    "id,description,created_at,updated_at,state,progress,note,steps,result,error,waiting,run_at,daily,memory";
 
 pub struct Store {
     db: Connection,
@@ -44,6 +49,13 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         result: row.get(8)?,
         error: row.get(9)?,
         waiting: row.get(10)?,
+        run_at: row.get(11)?,
+        daily: row.get(12)?,
+        memory: row
+            .get::<_, Option<String>>(13)?
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .map(|m| Memory::from_json(&m))
+            .unwrap_or_default(),
     };
     match steps {
         Some(steps) => found.steps = steps,
@@ -82,14 +94,36 @@ impl Store {
                 hidden INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS tasks_queue ON tasks(state,id);",
         )?;
+        // Added after the first release of the table.
+        for (column, kind) in [
+            ("run_at", "INTEGER"),
+            ("daily", "INTEGER NOT NULL DEFAULT 0"),
+            ("memory", "TEXT"),
+        ] {
+            let there: bool = db.query_row(
+                "SELECT COUNT(*)>0 FROM pragma_table_info('tasks') WHERE name=?1",
+                [column],
+                |r| r.get(0),
+            )?;
+            if !there {
+                db.execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {column} {kind}"))?;
+            }
+        }
         Ok(Self { db })
     }
 
-    pub fn add(&self, description: &str) -> rusqlite::Result<Task> {
+    pub fn add(&self, description: &str, schedule: Schedule, steps: &[Step]) -> rusqlite::Result<Task> {
         let t = now();
+        let steps: Vec<_> = steps.iter().map(Step::to_json).collect();
         self.db.execute(
-            "INSERT INTO tasks(description,created_at,updated_at,state) VALUES(?1,?2,?2,'pending')",
-            params![description, t],
+            "INSERT INTO tasks(description,created_at,updated_at,state,run_at,daily,steps) VALUES(?1,?2,?2,'pending',?3,?4,?5)",
+            params![
+                description,
+                t,
+                schedule.run_at,
+                schedule.daily,
+                serde_json::Value::Array(steps).to_string()
+            ],
         )?;
         let id = self.db.last_insert_rowid();
         self.get(id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
@@ -109,21 +143,30 @@ impl Store {
         query.query_map([], task)?.collect()
     }
 
-    /// The oldest pending task that is not waiting for the user.
-    pub fn next_ready(&self) -> rusqlite::Result<Option<Task>> {
+    /// The pending task whose turn it is: due, and not waiting for the user.
+    pub fn next_ready(&self, now: i64) -> rusqlite::Result<Option<Task>> {
         self.db
             .query_row(
-                &format!("SELECT {COLUMNS} FROM tasks WHERE state='pending' AND waiting IS NULL ORDER BY id LIMIT 1"),
-                [],
+                &format!("SELECT {COLUMNS} FROM tasks WHERE state='pending' AND waiting IS NULL AND (run_at IS NULL OR run_at<=?1) ORDER BY COALESCE(run_at,created_at),id LIMIT 1"),
+                [now],
                 task,
             )
             .optional()
     }
 
+    /// When the next scheduled task is due.
+    pub fn next_due(&self) -> rusqlite::Result<Option<i64>> {
+        self.db.query_row(
+            "SELECT MIN(run_at) FROM tasks WHERE state='pending' AND waiting IS NULL",
+            [],
+            |r| r.get(0),
+        )
+    }
+
     pub fn save(&self, task: &Task) -> rusqlite::Result<()> {
         let steps: Vec<_> = task.steps.iter().map(Step::to_json).collect();
         self.db.execute(
-            "UPDATE tasks SET updated_at=?2,state=?3,progress=?4,note=?5,steps=?6,result=?7,error=?8,waiting=?9 WHERE id=?1",
+            "UPDATE tasks SET updated_at=?2,state=?3,progress=?4,note=?5,steps=?6,result=?7,error=?8,waiting=?9,description=?10,memory=?11 WHERE id=?1",
             params![
                 task.id,
                 now(),
@@ -134,6 +177,8 @@ impl Store {
                 task.result,
                 task.error,
                 task.waiting,
+                task.description,
+                task.memory.to_json().to_string(),
             ],
         )?;
         Ok(())
@@ -155,9 +200,11 @@ impl Store {
             "UPDATE tasks SET state='failed',error=?1,note='',waiting=NULL,updated_at=?2 WHERE state='running'",
             params![INTERRUPTED, now()],
         )?;
+        // A schedule still to come stands; anything overdue is held.
+        let t = now();
         tx.execute(
-            "UPDATE tasks SET waiting=?1,note='',updated_at=?2 WHERE state='pending'",
-            params![HELD, now()],
+            "UPDATE tasks SET waiting=CASE WHEN run_at IS NULL THEN ?1 ELSE ?2 END,note='',updated_at=?3 WHERE state='pending' AND (run_at IS NULL OR run_at<=?3)",
+            params![HELD, MISSED, t],
         )?;
         tx.commit()
     }
@@ -179,6 +226,12 @@ mod tests {
         }
         fn save(&self, _: &str, _: &str) -> Result<String, String> {
             Err("not saved".into())
+        }
+        fn files(&self, _: &str, _: &Arc<AtomicBool>) -> Result<String, String> {
+            Err("no files".into())
+        }
+        fn control(&self, _: &str, _: &Arc<AtomicBool>) -> Result<String, String> {
+            Err("no control".into())
         }
     }
 

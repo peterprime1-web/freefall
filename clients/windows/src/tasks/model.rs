@@ -59,31 +59,76 @@ pub enum Action {
     Open,
     /// Save the latest text as a new file in Documents\Primus.
     Save,
+    /// Work with files in the allowed folders, through the file assistant.
+    Files,
+    /// Click and type in an open app, through computer control.
+    Control,
+    /// Look at the results so far and add any further steps needed.
+    More,
+    /// Say the detail to the user.
+    Remind,
+    /// Look at the screen once and answer about it.
+    Screen,
+    /// List the files of a project.
+    List,
+    /// Find text in a project.
+    Grep,
+    /// Read one file.
+    Read,
+    /// Change one place in one file, after the user has seen it.
+    Edit,
+    /// Run a project's tests, after the user allowed the command.
+    Test,
 }
 
 impl Action {
+    const ALL: [(Action, &'static str); 14] = [
+        (Action::Think, "think"),
+        (Action::Search, "search"),
+        (Action::Open, "open"),
+        (Action::Save, "save"),
+        (Action::Files, "files"),
+        (Action::Control, "control"),
+        (Action::More, "more"),
+        (Action::Remind, "remind"),
+        (Action::Screen, "screen"),
+        (Action::List, "list"),
+        (Action::Grep, "grep"),
+        (Action::Read, "read"),
+        (Action::Edit, "edit"),
+        (Action::Test, "test"),
+    ];
+
     pub fn name(self) -> &'static str {
-        match self {
-            Action::Think => "think",
-            Action::Search => "search",
-            Action::Open => "open",
-            Action::Save => "save",
-        }
+        Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Action::Think, Action::Search, Action::Open, Action::Save]
-            .into_iter()
-            .find(|a| a.name() == name)
+        Self::ALL.iter().find(|a| a.1 == name).map(|a| a.0)
     }
 
-    /// What the user is asked to allow before this runs, if anything.
-    /// Whatever touches the desktop they are working on asks first.
-    pub fn approval(self, detail: &str) -> Option<String> {
-        match self {
-            Action::Open => Some(format!("Allow Primus to open {detail}?")),
-            Action::Think | Action::Search | Action::Save => None,
-        }
+    /// Whether the step's output is an answer in words.
+    pub fn writes(self) -> bool {
+        matches!(self, Action::Think | Action::Search | Action::Files | Action::Screen)
+    }
+
+    /// Whether later steps are shown the output.
+    pub fn informs(self) -> bool {
+        self.writes() || matches!(self, Action::List | Action::Grep | Action::Read | Action::Test)
+    }
+
+    /// Whether the output holds what is on this computer, which a web search
+    /// must never be given.
+    pub fn private(self) -> bool {
+        self.informs() && !matches!(self, Action::Think | Action::Search)
+    }
+
+    /// Changes something, so it is verified afterwards and never retried alone.
+    pub fn acts(self) -> bool {
+        matches!(
+            self,
+            Action::Open | Action::Files | Action::Control | Action::Edit | Action::Test
+        )
     }
 }
 
@@ -94,6 +139,8 @@ pub struct Step {
     pub detail: String,
     /// Set once the step has been done.
     pub output: Option<String>,
+    /// The exact change or command worked out before asking for approval.
+    pub prepared: Option<String>,
 }
 
 impl Step {
@@ -102,11 +149,12 @@ impl Step {
             action,
             detail: detail.into(),
             output: None,
+            prepared: None,
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"action":self.action.name(),"detail":self.detail,"output":self.output})
+        json!({"action":self.action.name(),"detail":self.detail,"output":self.output,"prepared":self.prepared})
     }
 
     pub fn from_json(value: &Value) -> Option<Self> {
@@ -114,6 +162,7 @@ impl Step {
             action: Action::parse(value["action"].as_str()?)?,
             detail: value["detail"].as_str()?.into(),
             output: value["output"].as_str().map(String::from),
+            prepared: value["prepared"].as_str().map(String::from),
         })
     }
 }
@@ -134,6 +183,60 @@ pub struct Task {
     pub error: Option<String>,
     /// Why a pending task is held until the user says so.
     pub waiting: Option<String>,
+    /// Not to start before this time.
+    pub run_at: Option<i64>,
+    pub daily: bool,
+    pub memory: Memory,
+}
+
+/// What the agent keeps about a task besides its plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// What happened, oldest first.
+    pub log: Vec<String>,
+    /// What must be true for the task to count as done.
+    pub done_when: String,
+    /// A question the user has to answer before planning goes on.
+    pub question: Option<String>,
+    pub questions: u8,
+    pub replans: u8,
+    pub reviews: u8,
+    /// Model requests made so far.
+    pub calls: u16,
+}
+
+const MAX_LOG: usize = 100;
+
+impl Memory {
+    pub fn note(&mut self, what: impl Into<String>) {
+        let what: String = what.into().chars().take(300).collect();
+        self.log.push(what);
+        let extra = self.log.len().saturating_sub(MAX_LOG);
+        self.log.drain(..extra);
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"log":self.log,"doneWhen":self.done_when,"question":self.question,"questions":self.questions,
+            "replans":self.replans,"reviews":self.reviews,"calls":self.calls})
+    }
+
+    pub fn from_json(value: &Value) -> Self {
+        let number = |key: &str| value[key].as_u64().unwrap_or_default();
+        Self {
+            log: value["log"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|l| l.as_str().map(String::from))
+                .collect(),
+            done_when: value["doneWhen"].as_str().unwrap_or_default().into(),
+            question: value["question"].as_str().map(String::from),
+            questions: number("questions") as u8,
+            replans: number("replans") as u8,
+            reviews: number("reviews") as u8,
+            calls: number("calls") as u16,
+        }
+    }
 }
 
 impl Task {
@@ -170,6 +273,10 @@ impl Task {
             "result":self.result,
             "error":self.error,
             "waiting":self.waiting,
+            "runAt":self.run_at,
+            "daily":self.daily,
+            "log":self.memory.log,
+            "question":self.memory.question,
         })
     }
 }
@@ -178,7 +285,10 @@ impl Task {
 /// "task: ..." or "in the background, ...". Only these openings count, so an
 /// ordinary message is never turned into one.
 pub fn from_request(text: &str) -> Option<String> {
-    const OPENINGS: [&str; 10] = [
+    const OPENINGS: [&str; 14] = [
+        "agent:",
+        "goal:",
+        "objective:",
         "background task:",
         "new task:",
         "task:",
@@ -189,6 +299,7 @@ pub fn from_request(text: &str) -> Option<String> {
         "in the background,",
         "in the background ",
         "as a background task,",
+        "remind me ",
     ];
     let trimmed = text.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -198,7 +309,13 @@ pub fn from_request(text: &str) -> Option<String> {
         .map_or(0, |p| p.len());
     let rest = &lower[start..];
     let opening = OPENINGS.iter().find(|o| rest.starts_with(**o))?;
-    let task = trimmed[start + opening.len()..].trim();
+    // A reminder keeps its opening, so it is known for one.
+    let from = if *opening == "remind me " {
+        start
+    } else {
+        start + opening.len()
+    };
+    let task = trimmed[from..].trim();
     (!task.is_empty()).then(|| task.to_string())
 }
 
@@ -233,6 +350,10 @@ mod tests {
         assert_eq!(
             from_request("Can you add a task to plan my week").as_deref(),
             Some("plan my week")
+        );
+        assert_eq!(
+            from_request("Remind me to stretch at 5pm").as_deref(),
+            Some("Remind me to stretch at 5pm")
         );
         for ordinary in [
             "What is playing in the background?",

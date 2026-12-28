@@ -424,14 +424,26 @@ Chat replies can use Gemini's Google Search tool, with no browser opened; source
 
 ## Task Manager
 
-Tasks run on their own thread, one at a time and oldest first, while the chat
-stays usable. Add one in the **Tasks** panel (sidebar, or **Task Manager** in
-the tray and orb menu), or say or type "task: ..." or "in the background, ...".
+Tasks run on their own thread, one at a time, while the chat stays usable. Add
+one in the **Tasks** panel (sidebar, or **Task Manager** in the tray and orb
+menu), or say or type "task: ...", "in the background, ..." or "remind me to
+... at 5pm".
 
-- A task is planned by Gemini into at most six typed steps: `think`, `search`,
-  `open` (an installed app, which asks first) and `save` (a new file in
-  Documents\Primus, never replacing one). Nothing runs commands, deletes, sends
-  or controls the mouse and keyboard; such tasks fail with the reason.
+- A task is planned by Gemini into typed steps: `think`, `search`, `save` (a new
+  file in Documents\Primus, never replacing one), `files` (the file assistant,
+  in the allowed folders only, with its own confirmations), `open` and `control`
+  (computer control; both ask first) and `more`, which adds further steps after
+  reading results. Added steps can only think, search and save, so text read
+  from a page or file cannot make a task touch files or apps. Nothing runs
+  commands.
+- App control uses the same flow and kill switch as the chat. Every plan is
+  shown for approval, even while a timed computer approval is running.
+- **Schedules:** "in 20 minutes", "at 17:00", "tomorrow at 8am", "every day at
+  7:00", or the Run at box. Tasks run only while Primus is open. After a
+  restart, future ones stand; missed ones wait for **Allow**. Cancelling a daily
+  task ends the series.
+- Finished and failed tasks raise a Windows notification and are written into
+  the current chat.
 - States: pending, running, completed, failed, cancelled. History is kept in
   `%LOCALAPPDATA%\Primus\tasks.sqlite3`. **Remove** hides a finished task; it
   does not erase it from that file.
@@ -439,8 +451,37 @@ the tray and orb menu), or say or type "task: ..." or "in the background, ...".
   was waiting its turn is held until you choose **Allow**. Approvals are not saved.
 - Each model call stops after three minutes, or at once when the task is cancelled.
 
-Code: `src/tasks/` (model, store, planner, manager) and `src/task_host.rs`. A
-new kind of step is an `Action` with its approval rule and a `Tools` method.
+Code: `src/tasks/` (model, store, planner, schedule, manager), `src/task_host.rs`
+and the task section of `src/shell.rs`. A new kind of step is an `Action` with
+its approval rule and a `Tools` method.
+
+### Autonomous agent
+
+A task is an objective. Gemini plans it with the tools in
+`src/tasks/tools.rs` (only those available right now are offered), Primus
+carries the steps out, shows each result to the next, replans a failed step
+(twice at most), and after anything that changed something or failed, asks
+Gemini whether the objective was met. An unmet objective is reported as failed.
+An unclear one gets a question to answer in the Tasks panel. Start one there,
+or with "agent: ...", "goal: ..." or "task: ...".
+
+| Tool | Approval |
+| --- | --- |
+| think, search, save, list, grep, read | none (read tools see allowed folders only) |
+| edit | each time, showing the exact text removed and added; the old file is kept in `%LOCALAPPDATA%\Primus\agent-backups` |
+| test | each time, showing the command |
+| screen | each time, or a running timed screen approval when your own words mention the screen |
+| open, control | each time |
+| files | the file assistant's own confirmations |
+
+Tests are only `cargo test`, `npm test`, `go test ./...`, `python -m pytest -q`
+or `dotnet test`, chosen from the project's files. They run the project's own
+code with your account's rights and are not sandboxed, so only allow them for
+code you trust. Build and script files are never edited. Steps added after
+planning cannot open or control apps, look at the screen, or search the web once
+files have been read. A task stops after 30 Gemini requests or 24 steps.
+Pause takes effect after the current step. A failed or cancelled task can be
+resumed with its finished steps kept; approvals are asked again.
 
 ## Talking from the floating button
 

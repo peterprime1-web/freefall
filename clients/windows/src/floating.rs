@@ -352,6 +352,25 @@ pub fn add_tray(owner: HWND) -> bool {
     }
 }
 
+/// A Windows notification from the tray icon.
+pub fn notify(owner: HWND, title: &str, text: &str) {
+    let mut data = tray_data(owner);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    // Both fields end with a zero: the last unit is never written.
+    let fill = |to: &mut [u16], from: &str| {
+        to.fill(0);
+        let room = to.len() - 1;
+        for (to, from) in to[..room].iter_mut().zip(from.encode_utf16()) {
+            *to = from;
+        }
+    };
+    fill(&mut data.szInfoTitle, title);
+    fill(&mut data.szInfo, text);
+    // SAFETY: data is complete.
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+}
+
 pub fn remove_tray(owner: HWND) {
     // SAFETY: identifies the icon by window and id.
     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray_data(owner)) };
